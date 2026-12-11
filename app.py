@@ -2,6 +2,7 @@ from flask import Flask, request, session, redirect, url_for, jsonify
 import sqlite3, hashlib, secrets, time, math, statistics, threading, traceback, os, json
 import requests as rq
 from functools import wraps
+from urllib.parse import urlencode
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
@@ -14,8 +15,9 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8703361353:AAFZoJu8UW
 TELEGRAM_CHAT_IDS = [x.strip() for x in os.environ.get("TELEGRAM_CHAT_IDS", "7198809557,6065933220").split(",") if x.strip()]
 ENABLE_TELEGRAM_PUSH = os.environ.get("ENABLE_TELEGRAM_PUSH", "0") == "1"
 
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
-APPLE_CLIENT_ID = os.environ.get("APPLE_CLIENT_ID", "")
+GOOGLE_CLIENT_ID = "REMOVED_GOOGLE_CLIENT_ID"
+GOOGLE_CLIENT_SECRET = "REMOVED_GOOGLE_CLIENT_SECRET"
+APPLE_CLIENT_ID = ""
 
 # =========================
 # STOCK BOT CONSTANTS & CONFIG
@@ -289,37 +291,6 @@ def init_db():
             last_count INTEGER DEFAULT 0
         )""")
         c.execute("INSERT OR IGNORE INTO scan_state (id, last_scan, last_count) VALUES (1, 0, 0)")
-
-        c.execute("""CREATE TABLE IF NOT EXISTS connected_brokers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            broker_name TEXT NOT NULL,
-            connection_mode TEXT NOT NULL,
-            account_label TEXT,
-            status TEXT DEFAULT 'connected',
-            created_at INTEGER
-        )""")
-
-        c.execute("""CREATE TABLE IF NOT EXISTS success_stories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            author_name TEXT NOT NULL,
-            market TEXT DEFAULT 'Crypto',
-            symbol TEXT,
-            title TEXT NOT NULL,
-            story TEXT NOT NULL,
-            pnl_note TEXT,
-            created_at INTEGER
-        )""")
-
-        c.execute("""CREATE TABLE IF NOT EXISTS daily_updates (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            date_key TEXT UNIQUE NOT NULL,
-            headline TEXT NOT NULL,
-            market_analysis TEXT NOT NULL,
-            trading_notes TEXT NOT NULL,
-            created_at INTEGER
-        )""")
 
         conn.commit()
         conn.close()
@@ -1486,7 +1457,7 @@ def get_user_settings(user_id):
     return (row[0] if row[0] in ALLOWED_TIMEFRAMES else DEFAULT_TIMEFRAME), (exs or ALL_EXCHANGES)
 
 # =========================
-# NEWS & DAILY ANALYSIS HELPERS
+# NEWS HELPERS
 # =========================
 def fetch_market_news(category="general", symbol=None):
     articles = []
@@ -1520,42 +1491,6 @@ def fetch_market_news(category="general", symbol=None):
     except Exception:
         pass
     return articles
-
-def build_daily_brief():
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    strongest, weakest = find_strongest_weakest_pairs()
-    fx_parts = []
-    if strongest:
-        fx_parts.append(f"Strongest FX: {strongest['pair']} ({strongest['score']:.2f})")
-    if weakest:
-        fx_parts.append(f"Weakest FX: {weakest['pair']} ({weakest['score']:.2f})")
-    if not fx_parts:
-        fx_parts.append("FX baselines accumulating across major pairs")
-
-    recent_sigs = []
-    try:
-        with _db_lock:
-            conn = get_db()
-            c = conn.cursor()
-            c.execute("""SELECT symbol, signal, score, timeframe
-                         FROM alerts_log WHERE signal != 'NO TRADE'
-                         ORDER BY created_at DESC LIMIT 4""")
-            recent_sigs = [f"{r[0]} {r[1]} ({r[2]}/5 · {r[3] or '1hr'})" for r in c.fetchall()]
-            conn.close()
-    except Exception:
-        pass
-
-    notes = (
-        f"Recent Setups: {', '.join(recent_sigs)}."
-        if recent_sigs
-        else "Waiting for 3/5+ confluence setups with aggression and absorption confirmation."
-    )
-    return {
-        "date_key": today,
-        "headline": f"Owfah Daily Trading & Analysis — {today}",
-        "market_analysis": " | ".join(fx_parts),
-        "trading_notes": notes,
-    }
 
 # =========================
 # ANALYSIS HELPERS (ported & scaled from bot)
@@ -2243,6 +2178,38 @@ def ensure_scanner_started():
         t = threading.Thread(target=background_scanner, daemon=True)
         t.start()
 
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    h = hashlib.sha256((salt + password).encode()).hexdigest()
+    return f"{salt}:{h}"
+
+def verify_password(password, stored):
+    try:
+        salt, h = stored.split(":")
+        return hashlib.sha256((salt + password).encode()).hexdigest() == h
+    except Exception:
+        return False
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return decorated
+
+def get_user_settings(user_id):
+    with _db_lock:
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("SELECT timeframe, exchanges FROM user_settings WHERE user_id=?", (user_id,))
+        row = c.fetchone()
+        conn.close()
+    if not row:
+        return DEFAULT_TIMEFRAME, ALL_EXCHANGES
+    exs = [x for x in (row[1] or "").split(",") if x in ALL_EXCHANGES]
+    return (row[0] if row[0] in ALLOWED_TIMEFRAMES else DEFAULT_TIMEFRAME), (exs or ALL_EXCHANGES)
+
 # =========================
 # CSS
 # =========================
@@ -2802,7 +2769,7 @@ footer { padding: 2.5rem 0 2rem; text-align: center; color: var(--text-muted); f
   margin-top: 0.25rem;
 }
 .bell-item .bell-meta b { color: var(--text-soft); font-weight: 600; }
-.bell-empty { text-center; padding: 2rem 1rem; color: var(--text-muted); font-size: 0.84rem; }
+.bell-empty { text-align: center; padding: 2rem 1rem; color: var(--text-muted); font-size: 0.84rem; }
 .bell-empty .bell-icon-lg { font-size: 1.4rem; display: block; margin-bottom: 0.45rem; opacity: 0.55; }
 
 @media (max-width: 640px) {
@@ -3120,12 +3087,97 @@ def render_login(error=None):
 @app.route("/auth/oauth/<provider>")
 def oauth_provider(provider):
     p = (provider or "").lower()
-    if p not in ("google", "apple"):
-        return redirect(url_for("login"))
-    client_id = GOOGLE_CLIENT_ID if p == "google" else APPLE_CLIENT_ID
-    if not client_id:
-        return render_login(f"{p.capitalize()} Sign-In requires {p.upper()}_CLIENT_ID in environment variables.")
-    return render_login(f"{p.capitalize()} OAuth callback endpoint ready; configure redirect URI to complete sign-in.")
+    if p == "google":
+        if not GOOGLE_CLIENT_ID:
+            return render_login("Google Sign-In is not configured.")
+        redirect_uri = url_for("google_callback", _external=True)
+        params = {
+            "client_id": GOOGLE_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "access_type": "online",
+            "prompt": "select_account",
+        }
+        return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params))
+    if p == "apple":
+        return render_login("Apple Sign-In is not configured yet.")
+    return redirect(url_for("login"))
+
+@app.route("/auth/oauth/google/callback")
+def google_callback():
+    error = request.args.get("error")
+    if error:
+        return render_login(f"Google authentication failed: {error}")
+    code = request.args.get("code")
+    if not code:
+        return render_login("Google authentication failed: no code received.")
+    redirect_uri = url_for("google_callback", _external=True)
+    try:
+        token_resp = rq.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+            timeout=15,
+        )
+        if token_resp.status_code != 200:
+            return render_login("Google authentication failed: could not obtain token.")
+        tokens = token_resp.json()
+        access_token = tokens.get("access_token")
+        if not access_token:
+            return render_login("Google authentication failed: no access token.")
+        userinfo_resp = rq.get(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10,
+        )
+        if userinfo_resp.status_code != 200:
+            return render_login("Google authentication failed: could not fetch profile.")
+        info = userinfo_resp.json()
+        email = (info.get("email") or "").strip().lower()
+        name = (info.get("name") or info.get("given_name") or "").strip()
+        provider_id = info.get("sub") or ""
+        if not email:
+            return render_login("Google authentication failed: no email provided.")
+
+        with _db_lock:
+            conn = get_db()
+            c = conn.cursor()
+            c.execute(
+                "SELECT id, name, email FROM users WHERE email=? OR (auth_provider='google' AND provider_id=?)",
+                (email, provider_id)
+            )
+            row = c.fetchone()
+            if row:
+                user_id = row[0]
+                c.execute(
+                    "UPDATE users SET auth_provider=?, provider_id=?, name=COALESCE(NULLIF(?, ''), name) WHERE id=?",
+                    ("google", provider_id, name, user_id)
+                )
+            else:
+                random_pw = hash_password(secrets.token_hex(32))
+                c.execute(
+                    """INSERT INTO users (email, password, name, auth_provider, provider_id, created_at)
+                       VALUES (?, ?, ?, 'google', ?, ?)""",
+                    (email, random_pw, name or email.split("@")[0], provider_id, int(time.time()))
+                )
+                user_id = c.lastrowid
+                c.execute("INSERT INTO user_settings (user_id) VALUES (?)", (user_id,))
+            conn.commit()
+            conn.close()
+
+        session["user_id"] = user_id
+        session["email"] = email
+        session["name"] = name or email.split("@")[0]
+        return redirect(url_for("select_dashboard"))
+    except Exception:
+        traceback.print_exc()
+        return render_login("Google authentication failed due to a server error.")
 
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
@@ -3199,9 +3251,9 @@ def logout():
     return redirect(url_for("home"))
 
 # =========================
-# SELECT DASHBOARD (STOCK vs CRYPTO + BROKERS / ALERTS / NEWS / STORIES & DAILY UPDATES)
+# SELECT DASHBOARD (STOCK vs CRYPTO + NEWS)
 # =========================
-SELECT_JS = """
+SELECT_JS = r"""
 async function hApi(path, method='GET', body=null) {
   const opts = { method, headers: {'Content-Type': 'application/json'} };
   if (body) opts.body = JSON.stringify(body);
@@ -3209,35 +3261,6 @@ async function hApi(path, method='GET', body=null) {
   return r.json();
 }
 function hEsc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-
-async function loadBrokers() {
-  const el = document.getElementById('brokersList');
-  const r = await hApi('/api/brokers');
-  const list = r.brokers || [];
-  if (!list.length) {
-    el.innerHTML = '<div class="empty-state">No connected brokers yet. Bamboo supports manual/portfolio sync.</div>';
-    return;
-  }
-  el.innerHTML = list.map(b => `
-    <div class="watch-item">
-      <div><b>${hEsc(b.broker_name)}</b><span class="tag">${hEsc(b.connection_mode)}</span>${b.account_label ? `<div style="font-size:0.74rem; color:var(--text-muted);">${hEsc(b.account_label)}</div>` : ''}</div>
-      <button data-del-broker="${b.id}" title="Remove">&times;</button>
-    </div>
-  `).join('');
-  el.querySelectorAll('button[data-del-broker]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      await hApi('/api/brokers', 'DELETE', { id: parseInt(btn.dataset.delBroker) });
-      loadBrokers();
-    });
-  });
-}
-
-async function loadAlertPrefs() {
-  const r = await hApi('/api/alerts/preferences');
-  document.getElementById('tgChatInput').value = r.telegram_chat_id || '';
-  document.getElementById('prefPlatform').checked = !!r.alerts_platform;
-  document.getElementById('prefTelegram').checked = !!r.alerts_telegram;
-}
 
 async function loadNews() {
   const cat = document.getElementById('newsCatSelect').value;
@@ -3257,83 +3280,9 @@ async function loadNews() {
   `).join('');
 }
 
-async function loadDailyUpdates() {
-  const el = document.getElementById('dailyUpdatesList');
-  const r = await hApi('/api/daily-updates');
-  const items = (r.updates || []).slice(0, 3);
-  if (!items.length) {
-    el.innerHTML = '<div class="empty-state">No daily updates yet.</div>';
-    return;
-  }
-  el.innerHTML = items.map(u => `
-    <div class="mini-row">
-      <b>${hEsc(u.headline)}</b>
-      <div style="font-size:0.76rem; color:var(--text-soft); margin-top:0.25rem;">${hEsc(u.market_analysis)}</div>
-      <div style="font-size:0.74rem; color:var(--text-muted); margin-top:0.2rem;">${hEsc(u.trading_notes)}</div>
-    </div>
-  `).join('');
-}
-
-async function loadStories() {
-  const el = document.getElementById('storiesList');
-  const r = await hApi('/api/stories');
-  const items = (r.stories || []).slice(0, 4);
-  if (!items.length) {
-    el.innerHTML = '<div class="empty-state">No success stories shared yet.</div>';
-    return;
-  }
-  el.innerHTML = items.map(s => `
-    <div class="mini-row">
-      <b>${hEsc(s.title)}</b> <span class="tag">${hEsc(s.market)}</span>
-      <div style="font-size:0.78rem; color:var(--text-soft); margin-top:0.25rem;">${hEsc(s.story)}</div>
-      <div style="font-size:0.72rem; color:var(--text-muted); margin-top:0.2rem;">By ${hEsc(s.author_name)}${s.pnl_note ? ' · ' + hEsc(s.pnl_note) : ''}</div>
-    </div>
-  `).join('');
-}
-
 document.addEventListener('DOMContentLoaded', () => {
-  loadBrokers();
-  loadAlertPrefs();
   loadNews();
-  loadDailyUpdates();
-  loadStories();
-
-  document.getElementById('brokerAddBtn').addEventListener('click', async () => {
-    const broker_name = document.getElementById('brokerSelect').value;
-    const connection_mode = document.getElementById('brokerMode').value;
-    const account_label = document.getElementById('brokerLabel').value.trim();
-    await hApi('/api/brokers', 'POST', { broker_name, connection_mode, account_label });
-    document.getElementById('brokerLabel').value = '';
-    loadBrokers();
-  });
-
-  document.getElementById('saveAlertPrefsBtn').addEventListener('click', async () => {
-    await hApi('/api/alerts/preferences', 'POST', {
-      telegram_chat_id: document.getElementById('tgChatInput').value.trim(),
-      alerts_platform: document.getElementById('prefPlatform').checked,
-      alerts_telegram: document.getElementById('prefTelegram').checked
-    });
-    const st = document.getElementById('alertPrefStatus');
-    st.textContent = 'Saved';
-    setTimeout(() => { st.textContent = ''; }, 1800);
-  });
-
   document.getElementById('newsCatSelect').addEventListener('change', loadNews);
-
-  document.getElementById('storyAddBtn').addEventListener('click', async () => {
-    const title = document.getElementById('storyTitle').value.trim();
-    const market = document.getElementById('storyMarket').value;
-    const pnl_note = document.getElementById('storyPnl').value.trim();
-    const story = document.getElementById('storyBody').value.trim();
-    if (!title || !story) return;
-    await hApi('/api/stories', 'POST', { title, market, pnl_note, story });
-    document.getElementById('storyTitle').value = '';
-    document.getElementById('storyPnl').value = '';
-    document.getElementById('storyBody').value = '';
-    loadStories();
-  });
-
-  document.getElementById('refreshDailyBtn').addEventListener('click', loadDailyUpdates);
 });
 """
 
@@ -3346,7 +3295,7 @@ def select_dashboard():
     content = f"""
     <section class="auth-hero container fade-in">
       <h1>Welcome, {name}</h1>
-      <p>Choose your market desk or manage connections, alerts, news, and daily analysis.</p>
+      <p>Choose your market desk or browse market news.</p>
     </section>
 
     <section class="container fade-in">
@@ -3384,39 +3333,6 @@ def select_dashboard():
 
       <div class="hub-grid">
         <div class="hub-card glass">
-          <h3><span>Broker Connection</span><span class="mode-tag">Bamboo · API</span></h3>
-          <div class="watch-form">
-            <select id="brokerSelect">
-              <option value="Bamboo">Bamboo (Manual Sync)</option>
-              <option value="Alpaca">Alpaca</option>
-              <option value="Interactive Brokers">Interactive Brokers</option>
-              <option value="Binance">Binance</option>
-              <option value="Other Broker">Other Broker</option>
-            </select>
-            <select id="brokerMode">
-              <option value="manual_sync">Manual Sync</option>
-              <option value="api_key">API Connection</option>
-            </select>
-          </div>
-          <div class="watch-form">
-            <input type="text" id="brokerLabel" placeholder="Account label (optional)" />
-            <button id="brokerAddBtn">Connect</button>
-          </div>
-          <div id="brokersList"><div class="empty-state">Loading…</div></div>
-        </div>
-
-        <div class="hub-card glass">
-          <h3><span>Alert Delivery</span><span class="mode-tag" id="alertPrefStatus"></span></h3>
-          <div class="input-group">
-            <label for="tgChatInput">Telegram Chat ID</label>
-            <input type="text" id="tgChatInput" placeholder="e.g. 7198809557" />
-          </div>
-          <label class="toggle-line"><span>Platform Bell Alerts</span><input type="checkbox" id="prefPlatform" checked /></label>
-          <label class="toggle-line"><span>Telegram Push Alerts</span><input type="checkbox" id="prefTelegram" checked /></label>
-          <button class="btn btn-secondary" style="padding:0.45rem 1rem; font-size:0.82rem; margin-top:0.35rem;" id="saveAlertPrefsBtn">Save Alert Routing</button>
-        </div>
-
-        <div class="hub-card glass">
           <h3>
             <span>Market News</span>
             <select id="newsCatSelect" style="padding:0.28rem 0.55rem; border-radius:8px; background:rgba(7,8,14,0.7); border:1px solid rgba(255,255,255,0.12); color:var(--text); font-size:0.76rem;">
@@ -3427,33 +3343,6 @@ def select_dashboard():
           <div class="mini-stack" id="newsList"><div class="empty-state">Loading news…</div></div>
         </div>
       </div>
-
-      <div class="hub-grid">
-        <div class="hub-card glass">
-          <h3><span>Daily Trading &amp; Analysis</span><button class="refresh-btn" id="refreshDailyBtn">↻ Refresh</button></h3>
-          <div class="mini-stack" id="dailyUpdatesList"><div class="empty-state">Loading daily brief…</div></div>
-        </div>
-
-        <div class="hub-card glass">
-          <h3><span>Success Stories</span></h3>
-          <div class="watch-form">
-            <input type="text" id="storyTitle" placeholder="Headline" />
-            <select id="storyMarket">
-              <option value="Crypto">Crypto</option>
-              <option value="Stocks">Stocks</option>
-              <option value="FX">FX</option>
-            </select>
-          </div>
-          <div class="watch-form">
-            <input type="text" id="storyPnl" placeholder="Setup / result note (optional)" />
-            <button id="storyAddBtn">Share</button>
-          </div>
-          <div class="input-group">
-            <textarea id="storyBody" rows="2" placeholder="Share your trade discipline or setup lesson…"></textarea>
-          </div>
-          <div class="mini-stack" id="storiesList"><div class="empty-state">Loading stories…</div></div>
-        </div>
-      </div>
     </section>
     """
     return base("Select Market — Owfah", "select", content, SELECT_JS)
@@ -3461,7 +3350,7 @@ def select_dashboard():
 # =========================
 # DASHBOARD
 # =========================
-DASH_JS = """
+DASH_JS = r"""
 const TF_LIST = ['5m','15m','30m','1hr','4h','1d','1w','1M'];
 const EX_LIST = ['binance','gateio','mexc','cmc'];
 
@@ -3539,7 +3428,7 @@ function renderWatchlist() {
     const up = chg >= 0;
     const itemTf = w.timeframe || state.timeframe;
     const meta = w.price
-      ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">$${fmtPrice(w.price)} <span style="color:${up?'#4ade80':'#f87171'}; font-weight:600;">${up?'▲':'▼'} ${chg.toFixed(2)}%</span> · Vol $${fmtNum(w.volume||0)}${w.poc?' · POC $'+fmtPrice(w.poc):''}</div>`
+      ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">$${fmtPrice(w.price)} <span style="color:${up?'#4ade80':'#f87171'}; font-weight:600;">${up?'▲':'▼'} ${chg.toFixed(2)}%</span> · Vol ${fmtNum(w.volume||0)}${w.poc?' · POC $'+fmtPrice(w.poc):''}</div>`
       : '';
     const tfOpts = TF_LIST.map(t => `<option value="${t}" ${t===itemTf?'selected':''}>${t}</option>`).join('');
     return `<div class="watch-item"><div><b>${esc(w.symbol)}</b><span class="tag">${esc(w.exchange)}</span>${meta}</div>
@@ -3815,7 +3704,7 @@ def dashboard():
 # =========================
 # STOCK DASHBOARD
 # =========================
-STOCK_DASH_JS = """
+STOCK_DASH_JS = r"""
 let stockState = { watchlist: [], bookmarks: [], lastUnread: 0 };
 
 async function sApi(path, method='GET', body=null) {
@@ -4510,132 +4399,12 @@ def api_set_exchanges():
         conn.close()
     return jsonify({"ok": True, "exchanges": exs})
 
-@app.route("/api/alerts/preferences", methods=["GET", "POST"])
-@login_required
-def api_alerts_preferences():
-    uid = session["user_id"]
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        chat_id = (data.get("telegram_chat_id") or "").strip()
-        p_on = 1 if data.get("alerts_platform", True) else 0
-        t_on = 1 if data.get("alerts_telegram", True) else 0
-        with _db_lock:
-            conn = get_db()
-            c = conn.cursor()
-            c.execute("""UPDATE users SET telegram_chat_id=?, alerts_platform=?, alerts_telegram=?
-                         WHERE id=?""", (chat_id, p_on, t_on, uid))
-            conn.commit()
-            conn.close()
-        return jsonify({"ok": True})
-    chat_id, p_on, t_on = get_user_alert_prefs(uid)
-    return jsonify({
-        "telegram_chat_id": chat_id or "",
-        "alerts_platform": p_on,
-        "alerts_telegram": t_on
-    })
-
-@app.route("/api/brokers", methods=["GET", "POST", "DELETE"])
-@login_required
-def api_brokers():
-    uid = session["user_id"]
-    with _db_lock:
-        conn = get_db()
-        c = conn.cursor()
-        if request.method == "GET":
-            c.execute("""SELECT id, broker_name, connection_mode, account_label, status, created_at
-                         FROM connected_brokers WHERE user_id=? ORDER BY created_at DESC""", (uid,))
-            rows = c.fetchall()
-            conn.close()
-            return jsonify({"brokers": [{
-                "id": r[0], "broker_name": r[1], "connection_mode": r[2],
-                "account_label": r[3], "status": r[4], "created_at": r[5]
-            } for r in rows]})
-
-        data = request.get_json(silent=True) or {}
-        if request.method == "POST":
-            broker_name = (data.get("broker_name") or "").strip()
-            connection_mode = (data.get("connection_mode") or "manual_sync").strip()
-            account_label = (data.get("account_label") or "").strip()
-            if not broker_name:
-                conn.close()
-                return jsonify({"error": "Broker name required"}), 400
-            c.execute("""INSERT INTO connected_brokers (user_id, broker_name, connection_mode, account_label, created_at)
-                         VALUES (?, ?, ?, ?, ?)""", (uid, broker_name, connection_mode, account_label, int(time.time())))
-            conn.commit()
-            conn.close()
-            return jsonify({"ok": True})
-
-        bid = data.get("id")
-        c.execute("DELETE FROM connected_brokers WHERE id=? AND user_id=?", (bid, uid))
-        conn.commit()
-        conn.close()
-        return jsonify({"ok": True})
-
 @app.route("/api/news")
 @login_required
 def api_news():
     cat = (request.args.get("category") or "general").strip().lower()
     sym = (request.args.get("symbol") or "").strip().upper() or None
     return jsonify({"articles": fetch_market_news(category=cat, symbol=sym)})
-
-@app.route("/api/daily-updates", methods=["GET", "POST"])
-@login_required
-def api_daily_updates():
-    with _db_lock:
-        conn = get_db()
-        c = conn.cursor()
-        if request.method == "POST":
-            data = request.get_json(silent=True) or {}
-            headline = (data.get("headline") or "").strip()
-            analysis = (data.get("market_analysis") or "").strip()
-            notes = (data.get("trading_notes") or "").strip()
-            dkey = time.strftime("%Y-%m-%d", time.gmtime())
-            if headline and analysis:
-                c.execute("""INSERT OR REPLACE INTO daily_updates (date_key, headline, market_analysis, trading_notes, created_at)
-                             VALUES (?, ?, ?, ?, ?)""", (dkey, headline, analysis, notes, int(time.time())))
-                conn.commit()
-        else:
-            brief = build_daily_brief()
-            c.execute("""INSERT OR IGNORE INTO daily_updates (date_key, headline, market_analysis, trading_notes, created_at)
-                         VALUES (?, ?, ?, ?, ?)""",
-                      (brief["date_key"], brief["headline"], brief["market_analysis"], brief["trading_notes"], int(time.time())))
-            conn.commit()
-
-        c.execute("""SELECT id, date_key, headline, market_analysis, trading_notes, created_at
-                     FROM daily_updates ORDER BY date_key DESC LIMIT 10""")
-        rows = c.fetchall()
-        conn.close()
-    return jsonify({"updates": [{
-        "id": r[0], "date_key": r[1], "headline": r[2],
-        "market_analysis": r[3], "trading_notes": r[4], "created_at": r[5]
-    } for r in rows]})
-
-@app.route("/api/stories", methods=["GET", "POST"])
-@login_required
-def api_stories():
-    with _db_lock:
-        conn = get_db()
-        c = conn.cursor()
-        if request.method == "POST":
-            data = request.get_json(silent=True) or {}
-            title = (data.get("title") or "").strip()
-            story = (data.get("story") or "").strip()
-            market = (data.get("market") or "Crypto").strip()
-            pnl_note = (data.get("pnl_note") or "").strip()
-            if title and story:
-                author = session.get("name") or session.get("email") or "Trader"
-                c.execute("""INSERT INTO success_stories (user_id, author_name, market, symbol, title, story, pnl_note, created_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                          (session["user_id"], author, market, "", title, story, pnl_note, int(time.time())))
-                conn.commit()
-        c.execute("""SELECT id, author_name, market, symbol, title, story, pnl_note, created_at
-                     FROM success_stories ORDER BY created_at DESC LIMIT 20""")
-        rows = c.fetchall()
-        conn.close()
-    return jsonify({"stories": [{
-        "id": r[0], "author_name": r[1], "market": r[2], "symbol": r[3],
-        "title": r[4], "story": r[5], "pnl_note": r[6], "created_at": r[7]
-    } for r in rows]})
 
 def enrich_watchlist_item(sym, ex, tf):
     info = {"symbol": sym, "exchange": ex, "timeframe": tf, "price": 0.0, "change": 0.0, "volume": 0.0, "poc": 0.0}
