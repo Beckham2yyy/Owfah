@@ -1,8 +1,17 @@
 from flask import Flask, request, session, redirect, url_for, jsonify
-import sqlite3, hashlib, secrets, time, math, statistics, threading, traceback, os, json
+import hashlib, secrets, time, math, statistics, threading, traceback, os, json
 import requests as rq
 from functools import wraps
 from urllib.parse import urlencode
+
+try:
+    import psycopg2
+    import psycopg2.extras as pg_extras
+    _PG_DRIVER = "psycopg2"
+except ImportError:
+    import psycopg
+    from psycopg.rows import dict_row
+    _PG_DRIVER = "psycopg"
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
@@ -217,19 +226,112 @@ def safe_get(url, **kwargs):
             return None
 
 # =========================
-# DATABASE
+# DATABASE (NEON POSTGRESQL)
 # =========================
+NEON_DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
+    "postgresql://neondb_owner:npg_Yi3B4mALebfT@ep-quiet-unit-am6au9oo-pooler.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+)
+
+def _adapt_sql(sql: str) -> str:
+    s = sql.strip()
+    if s.upper().startswith("PRAGMA "):
+        return "SELECT 1"
+    s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    s = s.replace("INSERT OR IGNORE INTO", "INSERT INTO")
+    s = s.replace("INSERT OR REPLACE INTO", "REPLACE INTO")
+    if s.startswith("REPLACE INTO "):
+        # Convert simple REPLACE INTO table (cols) VALUES (...) -> INSERT INTO table (cols) VALUES (...) ON CONFLICT DO NOTHING
+        s = "INSERT INTO " + s[len("REPLACE INTO "):]
+        if "ON CONFLICT" not in s.upper():
+            s = s + " ON CONFLICT DO NOTHING"
+    if s.lstrip().upper().startswith("INSERT INTO ") and "ON CONFLICT" not in s.upper():
+        if "users (email," in s or "watchlist (symbol," in s or "bookmarks (symbol," in s or "scan_state (id," in s or "stock_scan_state (id," in s or "user_settings (user_id)" in s:
+            s = s + " ON CONFLICT DO NOTHING"
+    return s.replace("?", "%s")
+
+class _PgCursorWrapper:
+    def __init__(self, cur, conn):
+        self._cur = cur
+        self._conn = conn
+        self.lastrowid = None
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        adapted = _adapt_sql(sql)
+        if adapted == "SELECT 1":
+            self.rowcount = 0
+            return self
+        is_insert = adapted.lstrip().upper().startswith("INSERT INTO ")
+        if is_insert and "RETURNING" not in adapted.upper():
+            adapted_ret = adapted + " RETURNING id"
+            try:
+                if params is not None:
+                    self._cur.execute(adapted_ret, params)
+                else:
+                    self._cur.execute(adapted_ret)
+                r = self._cur.fetchone()
+                if r:
+                    self.lastrowid = r[0] if not isinstance(r, dict) else r.get("id")
+                self.rowcount = self._cur.rowcount
+                return self
+            except Exception:
+                self._conn.rollback()
+        if params is not None:
+            self._cur.execute(adapted, params)
+        else:
+            self._cur.execute(adapted)
+        self.rowcount = self._cur.rowcount
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+class _PgConnWrapper:
+    def __init__(self, dsn):
+        if _PG_DRIVER == "psycopg2":
+            self._conn = psycopg2.connect(dsn)
+        else:
+            self._conn = psycopg.connect(dsn)
+        self.row_factory = None
+
+    def cursor(self):
+        if _PG_DRIVER == "psycopg2":
+            if self.row_factory == dict:
+                cur = self._conn.cursor(cursor_factory=pg_extras.RealDictCursor)
+            else:
+                cur = self._conn.cursor()
+        else:
+            if self.row_factory == dict:
+                cur = self._conn.cursor(row_factory=dict_row)
+            else:
+                cur = self._conn.cursor()
+        return _PgCursorWrapper(cur, self._conn)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
 def get_db():
-    conn = sqlite3.connect("site.db", timeout=15, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+    return _PgConnWrapper(NEON_DATABASE_URL)
 
 def init_db():
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
         c.execute("""CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             email TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
             name TEXT,
@@ -237,16 +339,16 @@ def init_db():
             created_at INTEGER
         )""")
         for col_sql in [
-            "ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT 'local'",
-            "ALTER TABLE users ADD COLUMN provider_id TEXT",
-            "ALTER TABLE users ADD COLUMN telegram_chat_id TEXT",
-            "ALTER TABLE users ADD COLUMN alerts_platform INTEGER DEFAULT 1",
-            "ALTER TABLE users ADD COLUMN alerts_telegram INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT DEFAULT 'local'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS provider_id TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_chat_id TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_platform INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_telegram INTEGER DEFAULT 1",
         ]:
             try:
                 c.execute(col_sql)
             except Exception:
-                pass
+                conn.rollback()
 
         c.execute("""CREATE TABLE IF NOT EXISTS user_settings (
             user_id INTEGER PRIMARY KEY,
@@ -261,12 +363,12 @@ def init_db():
             PRIMARY KEY (user_id, symbol)
         )""")
         try:
-            c.execute("ALTER TABLE user_watchlist ADD COLUMN timeframe TEXT DEFAULT NULL")
+            c.execute("ALTER TABLE user_watchlist ADD COLUMN IF NOT EXISTS timeframe TEXT DEFAULT NULL")
         except Exception:
-            pass
+            conn.rollback()
 
         c.execute("""CREATE TABLE IF NOT EXISTS alerts_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             exchange TEXT NOT NULL,
             symbol TEXT NOT NULL,
             signal TEXT NOT NULL,
@@ -282,15 +384,15 @@ def init_db():
             user_id INTEGER DEFAULT NULL
         )""")
         try:
-            c.execute("ALTER TABLE alerts_log ADD COLUMN user_id INTEGER DEFAULT NULL")
+            c.execute("ALTER TABLE alerts_log ADD COLUMN IF NOT EXISTS user_id INTEGER DEFAULT NULL")
         except Exception:
-            pass
+            conn.rollback()
         c.execute("""CREATE TABLE IF NOT EXISTS scan_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             last_scan INTEGER DEFAULT 0,
             last_count INTEGER DEFAULT 0
         )""")
-        c.execute("INSERT OR IGNORE INTO scan_state (id, last_scan, last_count) VALUES (1, 0, 0)")
+        c.execute("INSERT INTO scan_state (id, last_scan, last_count) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING")
 
         conn.commit()
         conn.close()
@@ -301,9 +403,7 @@ init_db()
 # STOCK MARKET DATABASE & STATE
 # =========================
 def get_stock_db():
-    conn = sqlite3.connect("market.db", timeout=15, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+    return _PgConnWrapper(NEON_DATABASE_URL)
 
 def init_stock_db():
     with _stock_db_lock:
@@ -337,7 +437,7 @@ def init_stock_db():
         """)
         c.execute("""
         CREATE TABLE IF NOT EXISTS bookmark_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             symbol TEXT,
             alert_time INTEGER,
             price REAL,
@@ -348,7 +448,7 @@ def init_stock_db():
         """)
         c.execute("""
         CREATE TABLE IF NOT EXISTS stock_alerts_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             asset_type TEXT NOT NULL,
             symbol TEXT NOT NULL,
             direction TEXT NOT NULL,
@@ -373,9 +473,8 @@ def init_stock_db():
             last_count INTEGER DEFAULT 0
         )
         """)
-        c.execute("INSERT OR IGNORE INTO stock_scan_state (id, last_scan, last_count) VALUES (1, 0, 0)")
+        c.execute("INSERT INTO stock_scan_state (id, last_scan, last_count) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING")
 
-        existing_cols = {row[1] for row in c.execute("PRAGMA table_info(assets)").fetchall()}
         new_cols = [
             ("daily_start_price", "REAL DEFAULT 0"),
             ("daily_start_date", "TEXT DEFAULT ''"),
@@ -385,11 +484,11 @@ def init_stock_db():
             ("monthly_start_date", "TEXT DEFAULT ''"),
         ]
         for name, ddl in new_cols:
-            if name not in existing_cols:
-                try:
-                    c.execute(f"ALTER TABLE assets ADD COLUMN {name} {ddl}")
-                except Exception as e:
-                    print(f"Migration warning for {name}:", e)
+            try:
+                c.execute(f"ALTER TABLE assets ADD COLUMN IF NOT EXISTS {name} {ddl}")
+            except Exception as e:
+                conn.rollback()
+                print(f"Migration warning for {name}:", e)
         conn.commit()
         conn.close()
 
@@ -469,7 +568,7 @@ def stock_add_to_watchlist(symbol: str) -> bool:
             conn = get_stock_db()
             c = conn.cursor()
             c.execute(
-                "INSERT OR IGNORE INTO watchlist (symbol, added_at) VALUES (?, ?)",
+                "INSERT INTO watchlist (symbol, added_at) VALUES (?, ?) ON CONFLICT (symbol) DO NOTHING",
                 (symbol, int(time.time()))
             )
             conn.commit()
@@ -521,9 +620,15 @@ def stock_add_to_bookmarks(symbol: str, price=None, change=None, direction=None,
             conn = get_stock_db()
             c = conn.cursor()
             c.execute("""
-                INSERT OR REPLACE INTO bookmarks
+                INSERT INTO bookmarks
                 (symbol, added_at, last_price, last_change, last_direction, last_alert_time, note)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    last_price = EXCLUDED.last_price,
+                    last_change = EXCLUDED.last_change,
+                    last_direction = EXCLUDED.last_direction,
+                    last_alert_time = EXCLUDED.last_alert_time,
+                    note = COALESCE(EXCLUDED.note, bookmarks.note)
             """, (symbol, now, price, change, direction, now if price else None, note))
             conn.commit()
             conn.close()
@@ -1145,12 +1250,21 @@ def process_stock_symbol(symbol, price):
             conn = get_stock_db()
             c = conn.cursor()
             c.execute("""
-                INSERT OR REPLACE INTO assets
+                INSERT INTO assets
                 (symbol, baseline_price, baseline_volume,
                  daily_start_price, daily_start_date,
                  weekly_start_price, weekly_start_date,
                  monthly_start_price, monthly_start_date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    baseline_price = EXCLUDED.baseline_price,
+                    baseline_volume = EXCLUDED.baseline_volume,
+                    daily_start_price = EXCLUDED.daily_start_price,
+                    daily_start_date = EXCLUDED.daily_start_date,
+                    weekly_start_price = EXCLUDED.weekly_start_price,
+                    weekly_start_date = EXCLUDED.weekly_start_date,
+                    monthly_start_price = EXCLUDED.monthly_start_price,
+                    monthly_start_date = EXCLUDED.monthly_start_date
             """, (symbol, price, 0,
                   price, day_key,
                   price, week_key,
@@ -1422,760 +1536,6 @@ def ensure_stock_scanner_started():
             return
         _stock_scanner_started = True
         t = threading.Thread(target=background_stock_scanner, daemon=True)
-        t.start()
-
-def hash_password(password):
-    salt = secrets.token_hex(16)
-    h = hashlib.sha256((salt + password).encode()).hexdigest()
-    return f"{salt}:{h}"
-
-def verify_password(password, stored):
-    try:
-        salt, h = stored.split(":")
-        return hashlib.sha256((salt + password).encode()).hexdigest() == h
-    except Exception:
-        return False
-
-def login_required(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        return f(*args, **kwargs)
-    return decorated
-
-def get_user_settings(user_id):
-    with _db_lock:
-        conn = get_db()
-        c = conn.cursor()
-        c.execute("SELECT timeframe, exchanges FROM user_settings WHERE user_id=?", (user_id,))
-        row = c.fetchone()
-        conn.close()
-    if not row:
-        return DEFAULT_TIMEFRAME, ALL_EXCHANGES
-    exs = [x for x in (row[1] or "").split(",") if x in ALL_EXCHANGES]
-    return (row[0] if row[0] in ALLOWED_TIMEFRAMES else DEFAULT_TIMEFRAME), (exs or ALL_EXCHANGES)
-
-# =========================
-# NEWS HELPERS
-# =========================
-def fetch_market_news(category="general", symbol=None):
-    articles = []
-    try:
-        if symbol:
-            clean_sym = symbol.replace("USDT", "").replace("/", "").strip().upper()
-            today = time.strftime("%Y-%m-%d", time.gmtime())
-            week_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
-            r = safe_get(
-                "https://finnhub.io/api/v1/company-news",
-                params={"symbol": clean_sym, "from": week_ago, "to": today, "token": FINNHUB_API_KEY},
-                cache_ttl=300,
-            )
-        else:
-            finnhub_cat = "crypto" if category == "crypto" else "general"
-            r = safe_get(
-                "https://finnhub.io/api/v1/news",
-                params={"category": finnhub_cat, "token": FINNHUB_API_KEY},
-                cache_ttl=300,
-            )
-        if r is not None and r.status_code == 200 and isinstance(r.json(), list):
-            for item in r.json()[:15]:
-                articles.append({
-                    "headline": item.get("headline", ""),
-                    "summary": item.get("summary", ""),
-                    "source": item.get("source", "Market News"),
-                    "url": item.get("url", "#"),
-                    "datetime": item.get("datetime", int(time.time())),
-                    "category": item.get("category", category),
-                })
-    except Exception:
-        pass
-    return articles
-
-# =========================
-# ANALYSIS HELPERS (ported & scaled from bot)
-# =========================
-def calculate_atr(highs, lows, closes, period=14):
-    if len(closes) < period + 1: return 0.0
-    trs = []
-    for i in range(1, len(closes)):
-        tr = max(highs[i] - lows[i], abs(highs[i] - closes[i-1]), abs(lows[i] - closes[i-1]))
-        trs.append(tr)
-    return sum(trs[-period:]) / period
-
-def calculate_vwap_bands(highs, lows, closes, volumes):
-    if not volumes or len(volumes) != len(closes) or sum(volumes) == 0:
-        return None, 0.0, 0.0, []
-    tp = [(h + l + c) / 3 for h, l, c in zip(highs, lows, closes)]
-    vwap = sum(t * v for t, v in zip(tp, volumes)) / sum(volumes)
-    variance = sum(v * (p - vwap) ** 2 for p, v in zip(tp, volumes)) / sum(volumes)
-    std_dev = math.sqrt(variance)
-    slope = 0.0
-    if len(tp) >= 20: slope = tp[-1] - tp[-20]
-    elif len(tp) >= 5: slope = tp[-1] - tp[-5]
-    return vwap, std_dev, slope, tp
-
-def calculate_poc_va(highs, lows, closes, volumes):
-    if not volumes or len(volumes) != len(closes):
-        return None, None, None
-    min_p, max_p = min(lows), max(highs)
-    if max_p - min_p == 0: return closes[-1], closes[-1], closes[-1]
-    num_bins = 50
-    bin_size = (max_p - min_p) / num_bins
-    bins = {}
-    for c, v in zip(closes, volumes):
-        idx = max(0, min(int((c - min_p) / bin_size), num_bins - 1))
-        bins[idx] = bins.get(idx, 0) + v
-    if not bins: return None, None, None
-    sorted_bins = sorted(bins.items(), key=lambda x: x[1], reverse=True)
-    poc = min_p + (sorted_bins[0][0] + 0.5) * bin_size
-    total = sum(bins.values())
-    target = total * 0.70
-    cur = 0
-    va_prices = []
-    for idx, v in sorted_bins:
-        cur += v
-        va_prices.append(min_p + (idx + 0.5) * bin_size)
-        if cur >= target: break
-    return poc, max(va_prices) if va_prices else poc, min(va_prices) if va_prices else poc
-
-def detect_liquidity_wall(bids, asks):
-    bid_vols = [abs(float(b[1])) for b in bids if len(b) >= 2]
-    ask_vols = [abs(float(a[1])) for a in asks if len(a) >= 2]
-    all_vols = bid_vols + ask_vols
-    if not all_vols:
-        return False, False, 0, 0, 0, 0
-    median_vol = statistics.median(all_vols)
-    max_bid_vol = max(bid_vols) if bid_vols else 0
-    max_ask_vol = max(ask_vols) if ask_vols else 0
-    max_bid_price = float(bids[bid_vols.index(max_bid_vol)][0]) if bid_vols else 0
-    max_ask_price = float(asks[ask_vols.index(max_ask_vol)][0]) if ask_vols else 0
-    bid_wall = max_bid_vol > 5 * median_vol and max_bid_vol * max_bid_price > 50000
-    ask_wall = max_ask_vol > 5 * median_vol and max_ask_vol * max_ask_price > 50000
-    return bid_wall, ask_wall, max_bid_vol, max_bid_price, max_ask_vol, max_ask_price
-
-def calculate_cvd_divergence(closes, deltas):
-    if len(closes) < 20 or len(deltas) < 20:
-        return False, 0.0
-    price_up = closes[-1] > closes[-20]
-    price_down = closes[-1] < closes[-20]
-    cvd_sum = sum(deltas[-20:])
-    avg_vol = sum(abs(d) for d in deltas[-20:]) / 20 if deltas else 1.0
-    norm_change = abs(cvd_sum) / avg_vol if avg_vol > 0 else 0.0
-    divergence = (price_up and cvd_sum < 0) or (price_down and cvd_sum > 0)
-    expansion = norm_change >= 0.05
-    return divergence or expansion, norm_change
-
-def calculate_dynamic_d_vol(deltas, volumes, current_idx, lookback=200):
-    if len(deltas) < lookback or len(volumes) < lookback:
-        return 25.0
-    ratios = []
-    for i in range(max(0, current_idx - lookback), current_idx):
-        if volumes[i] > 0:
-            ratios.append(abs(deltas[i]) / volumes[i] * 100)
-    if not ratios:
-        return 25.0
-    ratios.sort()
-    threshold_idx = int(len(ratios) * 0.90)
-    return ratios[threshold_idx]
-
-def format_cvd(cvd):
-    a = abs(cvd)
-    if a >= 1_000_000: return f"{cvd/1_000_000:+.2f}M"
-    elif a >= 1_000: return f"{cvd/1_000:+.1f}K"
-    elif a >= 10: return f"{cvd:+.2f}"
-    else: return f"{cvd:+.4f}"
-
-def tradingview_url(exchange, raw_symbol):
-    if exchange == "gateio_spot":
-        base = raw_symbol.replace("_", ""); return f"https://www.tradingview.com/chart/?symbol=GATEIO:{base}"
-    if exchange == "gateio_fut":
-        base = raw_symbol.replace("_", ""); return f"https://www.tradingview.com/chart/?symbol=GATEIO:{base}.P"
-    if exchange == "mexc_spot":
-        return f"https://www.tradingview.com/chart/?symbol=MEXC:{raw_symbol}"
-    if exchange == "mexc_fut":
-        base = raw_symbol.replace("_", ""); return f"https://www.tradingview.com/chart/?symbol=MEXC:{base}.P"
-    if exchange == "binance_fut":
-        return f"https://www.tradingview.com/chart/?symbol=BINANCE:{raw_symbol}.P"
-    if exchange == "cmc":
-        return f"https://www.tradingview.com/chart/?symbol=BINANCE:{raw_symbol}USDT"
-    return raw_symbol
-
-# =========================
-# DATA FETCHERS (sync)
-# =========================
-def fetch_binance_klines(symbol, interval, limit=200):
-    try:
-        r = safe_get(BINANCE_FUTURES_KLINES, params={"symbol": symbol, "interval": interval, "limit": limit})
-        if r is None or r.status_code != 200: return None
-        data = r.json()
-        return {
-            "opens": [float(c[1]) for c in data],
-            "highs": [float(c[2]) for c in data],
-            "lows": [float(c[3]) for c in data],
-            "closes": [float(c[4]) for c in data],
-            "volumes": [float(c[5]) for c in data],
-            "deltas": [(2 * float(c[9])) - float(c[5]) for c in data]
-        }
-    except Exception:
-        return None
-
-def fetch_gateio_klines(symbol, interval, limit=200):
-    try:
-        r = safe_get("https://api.gateio.ws/api/v4/futures/usdt/candlesticks",
-                     params={"contract": symbol, "interval": interval, "limit": limit})
-        if r is None or r.status_code != 200: return None
-        data = r.json()
-        data.sort(key=lambda x: x[0])
-        return {
-            "opens": [float(c[1]) for c in data],
-            "closes": [float(c[2]) for c in data],
-            "highs": [float(c[3]) for c in data],
-            "lows": [float(c[4]) for c in data],
-            "volumes": [float(c[6]) for c in data],
-            "deltas": [float(c[6]) if float(c[2]) > float(c[1]) else -float(c[6]) for c in data]
-        }
-    except Exception:
-        return None
-
-def fetch_mexc_klines(symbol, interval, limit=200):
-    try:
-        r = safe_get(f"https://futures.mexc.com/api/v1/contract/kline/{symbol}",
-                     params={"interval": interval, "limit": limit})
-        if r is None or r.status_code != 200: return None
-        data = r.json()
-        if not data.get("success") or "data" not in data: return None
-        k = data["data"]
-        times = k.get("time", [])
-        if not times: return None
-        combined = list(zip(times, k["open"], k["close"], k["high"], k["low"], k["vol"]))
-        combined.sort(key=lambda x: x[0])
-        opens = [float(o) for _, o, _, _, _, _ in combined]
-        closes = [float(c) for _, _, c, _, _, _ in combined]
-        highs = [float(h) for _, _, _, h, _, _ in combined]
-        lows = [float(l) for _, _, _, _, l, _ in combined]
-        volumes = [float(v) for _, _, _, _, _, v in combined]
-        return {"opens": opens, "closes": closes, "highs": highs, "lows": lows,
-                "volumes": volumes, "deltas": [v if c > o else -v for o,c,v in zip(opens,closes,volumes)]}
-    except Exception:
-        return None
-
-def fetch_binance_orderflow(symbol):
-    res = {'footprint': 0.0, 'cvd': 0.0, 'max_bid_vol': 0.0, 'max_bid_price': 0.0, 'max_ask_vol': 0.0, 'max_ask_price': 0.0, 'bids': [], 'asks': []}
-    try:
-        r = safe_get(f"https://fapi.binance.com/fapi/v1/depth?symbol={symbol}&limit=20")
-        if r is not None and r.status_code == 200:
-            book = r.json()
-            bids, asks = book.get('bids', []), book.get('asks', [])
-            res['bids'], res['asks'] = bids, asks
-            bv = sum(float(b[1]) for b in bids if len(b) >= 2)
-            av = sum(float(a[1]) for a in asks if len(a) >= 2)
-            t = bv + av
-            if t > 0: res['footprint'] = (bv - av) / t
-            if bids: res['max_bid_vol'], res['max_bid_price'] = max((abs(float(b[1])), float(b[0])) for b in bids if len(b) >= 2)
-            if asks: res['max_ask_vol'], res['max_ask_price'] = max((abs(float(a[1])), float(a[0])) for a in asks if len(a) >= 2)
-    except Exception: pass
-    try:
-        r = safe_get(f"https://fapi.binance.com/fapi/v1/trades?symbol={symbol}&limit=1000")
-        if r is not None and r.status_code == 200:
-            cvd = 0.0
-            for t in r.json():
-                q = float(t.get('qty', 0))
-                cvd += q if not t.get('isBuyerMaker', True) else -q
-            res['cvd'] = cvd
-    except Exception: pass
-    return res
-
-def fetch_gateio_orderflow(symbol):
-    res = {'footprint': 0.0, 'cvd': 0.0, 'max_bid_vol': 0.0, 'max_bid_price': 0.0, 'max_ask_vol': 0.0, 'max_ask_price': 0.0, 'bids': [], 'asks': []}
-    try:
-        r = safe_get(f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={symbol}&limit=20")
-        if r is not None and r.status_code == 200:
-            book = r.json()
-            bids, asks = book.get('bids', []), book.get('asks', [])
-            res['bids'], res['asks'] = bids, asks
-            bv = sum(abs(float(b[1])) for b in bids if len(b) >= 2)
-            av = sum(abs(float(a[1])) for a in asks if len(a) >= 2)
-            t = bv + av
-            if t > 0: res['footprint'] = (bv - av) / t
-            if bids: res['max_bid_vol'], res['max_bid_price'] = max((abs(float(b[1])), float(b[0])) for b in bids if len(b) >= 2)
-            if asks: res['max_ask_vol'], res['max_ask_price'] = max((abs(float(a[1])), float(a[0])) for a in asks if len(a) >= 2)
-    except Exception: pass
-    try:
-        r = safe_get(f"https://api.gateio.ws/api/v4/futures/usdt/trades?contract={symbol}&limit=100")
-        if r is not None and r.status_code == 200:
-            res['cvd'] = sum(float(t.get('size', 0)) for t in r.json())
-    except Exception: pass
-    return res
-
-def fetch_mexc_orderflow(symbol):
-    res = {'footprint': 0.0, 'cvd': 0.0, 'max_bid_vol': 0.0, 'max_bid_price': 0.0, 'max_ask_vol': 0.0, 'max_ask_price': 0.0, 'bids': [], 'asks': []}
-    try:
-        r = safe_get(f"https://contract.mexc.com/api/v1/contract/depth/{symbol}?limit=20")
-        if r is not None and r.status_code == 200:
-            d = r.json()
-            if d.get('success'):
-                book = d.get('data', {})
-                bids, asks = book.get('bids', []), book.get('asks', [])
-                res['bids'], res['asks'] = bids, asks
-                bv = sum(abs(float(b[1])) for b in bids if len(b) >= 2)
-                av = sum(abs(float(a[1])) for a in asks if len(a) >= 2)
-                t = bv + av
-                if t > 0: res['footprint'] = (bv - av) / t
-                if bids: res['max_bid_vol'], res['max_bid_price'] = max((abs(float(b[1])), float(b[0])) for b in bids if len(b) >= 2)
-                if asks: res['max_ask_vol'], res['max_ask_price'] = max((abs(float(a[1])), float(a[0])) for a in asks if len(a) >= 2)
-    except Exception: pass
-    try:
-        r = safe_get(f"https://contract.mexc.com/api/v1/contract/deals/{symbol}?limit=100")
-        if r is not None and r.status_code == 200:
-            d = r.json()
-            if d.get('success'):
-                cvd = 0.0
-                for t in d.get('data', []):
-                    v = float(t.get('v', 0)); side = int(t.get('T', 0))
-                    if side == 1: cvd -= v
-                    elif side == 2: cvd += v
-                res['cvd'] = cvd
-    except Exception: pass
-    return res
-
-def fetch_cmc_listings(limit=100):
-    if not CMC_API_KEY:
-        return []
-    try:
-        r = safe_get(
-            CMC_LISTINGS,
-            params={"start": "1", "limit": str(limit), "convert": "USD"},
-            headers={"X-CMC_PRO_API_KEY": CMC_API_KEY},
-        )
-        if r is None or r.status_code != 200:
-            return []
-        return r.json().get("data") or []
-    except Exception:
-        return []
-
-def push_telegram_alert(text, chart_url=None):
-    if not ENABLE_TELEGRAM_PUSH or not TELEGRAM_BOT_TOKEN:
-        return
-    targets = list(TELEGRAM_CHAT_IDS)
-    try:
-        with _db_lock:
-            conn = get_db()
-            c = conn.cursor()
-            c.execute("""SELECT telegram_chat_id FROM users
-                         WHERE COALESCE(alerts_telegram, 1) = 1
-                           AND telegram_chat_id IS NOT NULL AND telegram_chat_id != ''""")
-            for r in c.fetchall():
-                if r[0] and r[0].strip() not in targets:
-                    targets.append(r[0].strip())
-            conn.close()
-    except Exception:
-        pass
-    for chat_id in targets:
-        try:
-            payload = {"chat_id": chat_id, "text": text}
-            if chart_url:
-                payload["reply_markup"] = {"inline_keyboard": [[{"text": "📊 Chart", "url": chart_url}]]}
-            _http.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=payload, timeout=(5, 8))
-        except Exception:
-            pass
-
-# =========================
-# OWFAH ENGINE (full parity & timeframe scaling with bot)
-# =========================
-def calculate_owfah(deltas, volumes, footprint, klines, current_price, of_data=None, is_major=False, tf=DEFAULT_TIMEFRAME):
-    empty = {
-        'score': 0, 'details': 'Insufficient Data', 'atr': 0,
-        'max_delta': 0, 'min_delta': 0, 'delta_vol_pct': 0,
-        'vwap': 0, 'poc': 0, 'vah': 0, 'val': 0, 'signal': 'NO TRADE',
-        'families': {}, 'footprint': footprint, 'cvd': (of_data or {}).get('cvd', 0.0),
-        'wall_bid': None, 'wall_ask': None, 'd_vol_passed': False, 'proximity_ok': False
-    }
-    if len(deltas) < 20 or len(volumes) < 20 or not klines:
-        return empty
-    highs, lows, closes = klines["highs"], klines["lows"], klines["closes"]
-    atr = calculate_atr(highs, lows, closes, ATR_PERIOD)
-    if atr <= 0: return empty
-
-    lookback = get_lookback(tf)
-    atr_mult = get_atr_mult(tf)
-    prox_mult = get_prox_mult(tf)
-    max_delta_factor = get_max_delta_factor(tf)
-    opp_cap = get_opp_delta_cap(tf)
-
-    # ---- D-Volume: P90 dynamic threshold OR z-score >= 2 ----
-    avg_vol = sum(volumes[-20:]) / 20
-    prev_delta = deltas[-2]; prev_vol = volumes[-2]
-    delta_vol_pct = (abs(prev_delta) / prev_vol * 100) if prev_vol > 0 else 0.0
-    d_vol_threshold = calculate_dynamic_d_vol(deltas, volumes, len(deltas) - 1, lookback=lookback)
-    try:
-        vol_mean = statistics.mean(volumes[-200:]) if len(volumes) >= 200 else statistics.mean(volumes)
-        if len(volumes) >= 200:
-            vol_std = statistics.stdev(volumes[-200:])
-        elif len(volumes) > 1:
-            vol_std = statistics.stdev(volumes)
-        else:
-            vol_std = 1.0
-    except statistics.StatisticsError:
-        vol_mean, vol_std = 0.0, 1.0
-    vol_z = (volumes[-1] - vol_mean) / vol_std if vol_std > 0 else 0.0
-    d_vol_passed = (delta_vol_pct >= max(20.0, d_vol_threshold * 0.8)) or (vol_z >= 2.0)
-
-    # ---- Delta conditions ----
-    max_delta = max(deltas[-20:]); min_delta = min(deltas[-20:])
-    curr_delta = deltas[-1]
-    long_delta_ok = (curr_delta >= max_delta * max_delta_factor) and (min_delta >= -opp_cap * avg_vol)
-    short_delta_ok = (curr_delta <= min_delta * max_delta_factor) and (max_delta <= opp_cap * avg_vol)
-
-    # ---- Footprint ----
-    fp_threshold = 0.50 if is_major else 0.20
-    fp_long = footprint >= fp_threshold
-    fp_short = footprint <= -fp_threshold
-
-    aggression_long = d_vol_passed and long_delta_ok and fp_long
-    aggression_short = d_vol_passed and short_delta_ok and fp_short
-
-    # ---- Location: Walls + SVP/POC/VAH/VAL ----
-    bid_wall = ask_wall = False
-    mb_price = ma_price = 0.0
-    mb_vol = ma_vol = 0.0
-    if of_data:
-        bid_wall, ask_wall, mb_vol, mb_price, ma_vol, ma_price = detect_liquidity_wall(of_data.get('bids', []), of_data.get('asks', []))
-
-    poc, vah, val = calculate_poc_va(highs, lows, closes, volumes)
-    svp_dist = atr_mult * atr
-    location_long = location_short = wall_long = wall_short = False
-
-    if poc is not None:
-        levels = [poc] + ([vah] if vah else []) + ([val] if val else [])
-        near_level = any(abs(current_price - lvl) <= svp_dist for lvl in levels)
-        if bid_wall and mb_price and abs(mb_price - poc) <= svp_dist:
-            wall_long = True; location_long = True
-        if ask_wall and ma_price and abs(ma_price - poc) <= svp_dist:
-            wall_short = True; location_short = True
-        if near_level:
-            if aggression_long or long_delta_ok: location_long = True
-            if aggression_short or short_delta_ok: location_short = True
-
-    # ---- Absorption ----
-    absorption_long = absorption_short = False
-    if wall_long and mb_price > 0 and current_price >= mb_price * INVALIDATION_SELL: absorption_long = True
-    if wall_short and ma_price > 0 and current_price <= ma_price * INVALIDATION_BUY: absorption_short = True
-    if long_delta_ok and curr_delta > 0 and closes[-1] <= closes[-2]: absorption_long = True
-    if short_delta_ok and curr_delta < 0 and closes[-1] >= closes[-2]: absorption_short = True
-
-    # ---- CVD Context (divergence OR expansion) ----
-    cvd_ok, _ = calculate_cvd_divergence(closes, deltas)
-
-    # ---- Value Bias: VWAP + POC migration ----
-    vwap, std_dev, slope, typical_prices = calculate_vwap_bands(highs, lows, closes, volumes)
-    vwap_long = vwap_short = False
-    if vwap is not None and std_dev > 0:
-        if slope > 0 and (vwap - std_dev <= current_price <= vwap + 0.5 * std_dev): vwap_long = True
-        if slope < 0 and (vwap - 0.5 * std_dev <= current_price <= vwap + std_dev): vwap_short = True
-
-    poc_long = poc_short = False
-    if poc is not None and len(typical_prices) >= 5:
-        mig_up = typical_prices[-1] > typical_prices[-5]; mig_down = typical_prices[-1] < typical_prices[-5]
-        near_poc = abs(current_price - poc) <= atr_mult * atr
-        if mig_up and near_poc: poc_long = True
-        if mig_down and near_poc: poc_short = True
-
-    value_long = vwap_long or poc_long
-    value_short = vwap_short or poc_short
-
-    # ---- Proximity ----
-    proximity_ok = False
-    key_levels = [x for x in [poc, vah, val, vwap, mb_price if mb_price else None, ma_price if ma_price else None] if x]
-    for lvl in key_levels:
-        dist = abs(current_price - lvl)
-        if dist <= prox_mult * atr: proximity_ok = True; break
-    if wall_long or wall_short: proximity_ok = True
-
-    # ---- Direction + Families ----
-    direction = None
-    if aggression_long and (absorption_long or location_long): direction = 'LONG'
-    elif aggression_short and (absorption_short or location_short): direction = 'SHORT'
-
-    families = {'Location': False, 'Aggression': False, 'Absorption': False, 'CVD': False, 'Value': False}
-    if direction == 'LONG':
-        families['Aggression'] = aggression_long
-        families['Absorption'] = absorption_long
-        families['Location'] = location_long or wall_long
-        families['CVD'] = cvd_ok
-        families['Value'] = value_long
-    elif direction == 'SHORT':
-        families['Aggression'] = aggression_short
-        families['Absorption'] = absorption_short
-        families['Location'] = location_short or wall_short
-        families['CVD'] = cvd_ok
-        families['Value'] = value_short
-
-    score = sum(1 for v in families.values() if v)
-    details = ", ".join([k for k, v in families.items() if v]) or "None"
-    signal = 'NO TRADE'
-    if (score >= CONFLUENCE_THRESHOLD and families['Aggression'] and families['Absorption']
-        and d_vol_passed and proximity_ok and direction is not None):
-        signal = direction
-
-    return {
-        'score': score, 'details': details, 'atr': atr,
-        'max_delta': max_delta, 'min_delta': min_delta, 'delta_vol_pct': delta_vol_pct,
-        'vwap': vwap or 0, 'poc': poc or 0, 'vah': vah or 0, 'val': val or 0,
-        'signal': signal, 'families': families, 'footprint': footprint,
-        'cvd': (of_data or {}).get('cvd', 0.0),
-        'wall_bid': {'price': mb_price, 'vol': mb_vol} if mb_price else None,
-        'wall_ask': {'price': ma_price, 'vol': ma_vol} if ma_price else None,
-        'd_vol_passed': d_vol_passed, 'proximity_ok': proximity_ok
-    }
-
-# =========================
-# ALERT LOGGING + BACKGROUND SCANNER
-# =========================
-def log_alert(exchange, symbol, signal, score, details, price, change_pct, volume, timeframe, kind='owfah'):
-    """Persist a validated OWFAH alert with 1h cooldown (mirrors bot COOLDOWN)."""
-    try:
-        with _db_lock:
-            conn = get_db()
-            c = conn.cursor()
-            cutoff = int(time.time()) - ALERT_COOLDOWN
-            c.execute("""SELECT id FROM alerts_log
-                         WHERE exchange=? AND symbol=? AND kind=? AND created_at>?""",
-                      (exchange, symbol, kind, cutoff))
-            if c.fetchone():
-                conn.close()
-                return False
-            c.execute("""INSERT INTO alerts_log
-                (exchange, symbol, signal, score, details, price, change_pct, volume, timeframe, kind, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (exchange, symbol, signal, score, details, price, change_pct, volume, timeframe, kind, int(time.time())))
-            conn.commit()
-            conn.close()
-        push_telegram_alert(
-            f"🚨 {exchange.upper()} {symbol} ({timeframe})\nSignal: {signal} · Score: {score}/5 ({details})\nPrice: {price:.4f} ({change_pct:+.2f}%)",
-            tradingview_url(exchange, symbol),
-        )
-        return True
-    except Exception:
-        traceback.print_exc()
-        return False
-
-def check_btc_wall(res, of, current_price, timeframe):
-    """BTC Wall tracker — mirror of bot's BTC_WATCHLIST logic."""
-    atr = res.get('atr', 0.0)
-    poc = res.get('poc', 0.0)
-    if atr <= 0 or poc <= 0: return
-
-    svp_dist = get_atr_mult(timeframe) * atr
-    mb_price = of.get('max_bid_price', 0.0)
-    ma_price = of.get('max_ask_price', 0.0)
-    mb_vol = of.get('max_bid_vol', 0.0)
-    ma_vol = of.get('max_ask_vol', 0.0)
-
-    if mb_price and abs(mb_price - poc) <= svp_dist and mb_vol > 50:
-        if mb_vol > BTC_WALL_STATE["highest_bid_wall"]["vol"]:
-            BTC_WALL_STATE["highest_bid_wall"] = {"price": mb_price, "vol": mb_vol}
-    if ma_price and abs(ma_price - poc) <= svp_dist and ma_vol > 50:
-        if ma_vol > BTC_WALL_STATE["highest_ask_wall"]["vol"]:
-            BTC_WALL_STATE["highest_ask_wall"] = {"price": ma_price, "vol": ma_vol}
-
-    bid_wall_price = BTC_WALL_STATE["highest_bid_wall"]["price"]
-    ask_wall_price = BTC_WALL_STATE["highest_ask_wall"]["price"]
-
-    if bid_wall_price > 0 and (current_price > bid_wall_price * INVALIDATION_BUY or abs(current_price - bid_wall_price) < atr * svp_dist):
-        if res.get('families', {}).get('Aggression') and of.get('footprint', 0.0) >= 0.20:
-            log_alert("binance_fut", "BTCUSDT", "LONG", res.get('score', 3),
-                      f"BTC Wall Bounce @ {bid_wall_price:.2f}", current_price, 0, 0, timeframe, kind='btc_wall')
-            BTC_WALL_STATE["highest_bid_wall"] = {"price": 0.0, "vol": 0.0}
-
-    if ask_wall_price > 0 and (current_price < ask_wall_price * INVALIDATION_SELL or abs(current_price - ask_wall_price) < atr * svp_dist):
-        if res.get('families', {}).get('Aggression') and of.get('footprint', 0.0) <= -0.20:
-            log_alert("binance_fut", "BTCUSDT", "SHORT", res.get('score', 3),
-                      f"BTC Wall Rejection @ {ask_wall_price:.2f}", current_price, 0, 0, timeframe, kind='btc_wall')
-            BTC_WALL_STATE["highest_ask_wall"] = {"price": 0.0, "vol": 0.0}
-
-def scan_gateio_futures_bg(tf):
-    try:
-        r = safe_get(GATEIO_FUTURES_TICKERS)
-        if r is None or r.status_code != 200: return
-        lookback = get_lookback(tf)
-        price_thresh = get_futures_price_threshold(tf)
-        for item in r.json():
-            sym = item.get("contract", "")
-            if not sym.endswith("_USDT"): continue
-            vol = float(item.get("volume_24h_quote", 0))
-            chg = float(item.get("change_percentage", 0))
-            price = float(item.get("last", 0))
-            if vol < FUTURES_MIN_VOLUME or abs(chg) < price_thresh: continue
-            k = fetch_gateio_klines(sym, TIMEFRAME_MAP[tf]["gateio"], lookback)
-            if not k or len(k["closes"]) < 20: continue
-            of = fetch_gateio_orderflow(sym)
-            base = sym.split("_")[0]
-            res = calculate_owfah(k["deltas"], k["volumes"], of.get("footprint", 0.0), k, price, of, is_major=base in BIG_COINS, tf=tf)
-            if res["signal"] != "NO TRADE":
-                log_alert("gateio_fut", sym, res["signal"], res["score"], res["details"], price, chg, vol, tf, kind='owfah')
-            time.sleep(0.05)
-    except Exception:
-        traceback.print_exc()
-
-def scan_mexc_futures_bg(tf):
-    try:
-        r = safe_get(MEXC_FUTURES_TICKERS)
-        if r is None or r.status_code != 200: return
-        lookback = get_lookback(tf)
-        price_thresh = get_futures_price_threshold(tf)
-        for item in (r.json().get("data") or []):
-            sym = item.get("symbol", "")
-            if not sym or not sym.endswith("USDT"): continue
-            vol = float(item.get("amount24", 0))
-            chg = float(item.get("riseFallRate", 0)) * 100
-            price = float(item.get("lastPrice", 0))
-            if vol < FUTURES_MIN_VOLUME or abs(chg) < price_thresh: continue
-            k = fetch_mexc_klines(sym, TIMEFRAME_MAP[tf]["mexc"], lookback)
-            if not k or len(k["closes"]) < 20: continue
-            of = fetch_mexc_orderflow(sym)
-            base = sym.split("_")[0]
-            res = calculate_owfah(k["deltas"], k["volumes"], of.get("footprint", 0.0), k, price, of, is_major=base in BIG_COINS, tf=tf)
-            if res["signal"] != "NO TRADE":
-                log_alert("mexc_fut", sym, res["signal"], res["score"], res["details"], price, chg, vol, tf, kind='owfah')
-            time.sleep(0.05)
-    except Exception:
-        traceback.print_exc()
-
-def scan_binance_futures_bg(tf):
-    try:
-        r = safe_get(BINANCE_FUTURES_TICKERS)
-        if r is None or r.status_code != 200: return
-        lookback = get_lookback(tf)
-        price_thresh = get_binance_price_threshold(tf)
-        for item in r.json():
-            sym = item.get("symbol", "")
-            if not sym.endswith("USDT"): continue
-            vol = float(item.get("quoteVolume", 0))
-            chg = float(item.get("priceChangePercent", 0))
-            price = float(item.get("lastPrice", 0))
-            if vol < FUTURES_MIN_VOLUME or abs(chg) < price_thresh: continue
-            k = fetch_binance_klines(sym, TIMEFRAME_MAP[tf]["binance"], lookback)
-            if not k or len(k["closes"]) < 20: continue
-            of = fetch_binance_orderflow(sym)
-            base = sym[:-4]
-            res = calculate_owfah(k["deltas"], k["volumes"], of.get("footprint", 0.0), k, price, of, is_major=base in BIG_COINS, tf=tf)
-            if res["signal"] != "NO TRADE":
-                log_alert("binance_fut", sym, res["signal"], res["score"], res["details"], price, chg, vol, tf, kind='owfah')
-            if sym == "BTCUSDT":
-                check_btc_wall(res, of, price, tf)
-            time.sleep(0.05)
-    except Exception:
-        traceback.print_exc()
-
-def scan_cmc_bg(tf):
-    try:
-        items = fetch_cmc_listings(60)
-        for coin in items:
-            sym = (coin.get("symbol") or "").upper()
-            if not sym or sym in ("USDT", "USDC", "DAI", "FDUSD", "BUSD"): continue
-            q = (coin.get("quote") or {}).get("USD") or {}
-            price = float(q.get("price") or 0)
-            vol = float(q.get("volume_24h") or 0)
-            mcap = float(q.get("market_cap") or 0)
-            chg = float(q.get("percent_change_24h") or 0)
-            if mcap < CMC_MIN_MARKETCAP or vol < CMC_MIN_VOLUME or abs(chg) < FUTURES_PRICE_CHANGE_THRESHOLD:
-                continue
-            pair = f"{sym}USDT"
-            k = fetch_binance_klines(pair, TIMEFRAME_MAP[tf]["binance"], get_lookback(tf))
-            if not k or len(k["closes"]) < 20: continue
-            of = fetch_binance_orderflow(pair)
-            res = calculate_owfah(k["deltas"], k["volumes"], of.get("footprint", 0.0), k, price, of, is_major=sym in BIG_COINS, tf=tf)
-            if res["signal"] != "NO TRADE":
-                log_alert("cmc", sym, res["signal"], res["score"], res["details"], price, chg, vol, tf, kind='owfah')
-            time.sleep(0.05)
-    except Exception:
-        traceback.print_exc()
-
-def get_active_scan_targets():
-    """Collect active timeframes and exchanges across user_settings."""
-    tfs = {BG_TIMEFRAME}
-    exs = {"binance", "gateio", "mexc"}
-    try:
-        with _db_lock:
-            conn = get_db()
-            c = conn.cursor()
-            c.execute("SELECT timeframe, exchanges FROM user_settings")
-            rows = c.fetchall()
-            conn.close()
-        for tf, ex_str in rows:
-            if tf in ALLOWED_TIMEFRAMES:
-                tfs.add(tf)
-            for e in (ex_str or "").split(","):
-                if e in ALL_EXCHANGES:
-                    exs.add(e)
-    except Exception:
-        pass
-    return sorted(tfs), sorted(exs)
-
-def run_full_scan():
-    """Full background scan — mirrors bot main() loop with user settings & scaling."""
-    global _scan_in_progress, _last_scan_time, _last_scan_alerts
-    if _scan_in_progress: return
-    _scan_in_progress = True
-    try:
-        tfs, exs = get_active_scan_targets()
-        before = 0
-        try:
-            with _db_lock:
-                conn = get_db()
-                c = conn.cursor()
-                c.execute("SELECT COUNT(*) FROM alerts_log")
-                before = c.fetchone()[0]
-                conn.close()
-        except Exception:
-            pass
-
-        for tf in tfs:
-            if "gateio" in exs:
-                scan_gateio_futures_bg(tf)
-            if "mexc" in exs:
-                scan_mexc_futures_bg(tf)
-            if "binance" in exs:
-                scan_binance_futures_bg(tf)
-            if "cmc" in exs and CMC_API_KEY:
-                scan_cmc_bg(tf)
-
-        try:
-            with _db_lock:
-                conn = get_db()
-                c = conn.cursor()
-                c.execute("SELECT COUNT(*) FROM alerts_log")
-                after = c.fetchone()[0]
-                now = int(time.time())
-                c.execute("UPDATE scan_state SET last_scan=?, last_count=? WHERE id=1", (now, after - before))
-                conn.commit()
-                conn.close()
-            _last_scan_alerts = after - before
-        except Exception:
-            pass
-
-        _last_scan_time = int(time.time())
-    except Exception:
-        traceback.print_exc()
-    finally:
-        _scan_in_progress = False
-
-def background_scanner():
-    time.sleep(3)
-    while True:
-        try:
-            run_full_scan()
-        except Exception:
-            traceback.print_exc()
-        time.sleep(CHECK_INTERVAL)
-
-def ensure_scanner_started():
-    global _scanner_started
-    with _scanner_start_lock:
-        if _scanner_started: return
-        _scanner_started = True
-        t = threading.Thread(target=background_scanner, daemon=True)
         t.start()
 
 def hash_password(password):
@@ -4917,7 +4277,7 @@ def api_set_timeframe():
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (uid,))
+        c.execute("INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING", (uid,))
         c.execute("UPDATE user_settings SET timeframe=? WHERE user_id=?", (tf, uid))
         conn.commit()
         conn.close()
@@ -4932,7 +4292,7 @@ def api_set_exchanges():
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (uid,))
+        c.execute("INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING", (uid,))
         c.execute("UPDATE user_settings SET exchanges=? WHERE user_id=?", (",".join(exs), uid))
         conn.commit()
         conn.close()
@@ -5023,7 +4383,12 @@ def api_watchlist():
         conn = get_db()
         c = conn.cursor()
         if request.method == "POST":
-            c.execute("INSERT OR REPLACE INTO user_watchlist (user_id, symbol, exchange, added_at, timeframe) VALUES (?, ?, ?, ?, ?)",
+            c.execute("""INSERT INTO user_watchlist (user_id, symbol, exchange, added_at, timeframe)
+                         VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT (user_id, symbol) DO UPDATE SET
+                             exchange = EXCLUDED.exchange,
+                             added_at = EXCLUDED.added_at,
+                             timeframe = EXCLUDED.timeframe""",
                       (uid, sym, ex, int(time.time()), item_tf))
         else:
             c.execute("DELETE FROM user_watchlist WHERE user_id=? AND symbol=?", (uid, sym))
@@ -5241,12 +4606,21 @@ def api_stocks_trend():
         row = c.fetchone()
         if not row:
             c.execute("""
-                INSERT OR REPLACE INTO assets
+                INSERT INTO assets
                 (symbol, baseline_price, baseline_volume,
                  daily_start_price, daily_start_date,
                  weekly_start_price, weekly_start_date,
                  monthly_start_price, monthly_start_date)
                 VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    baseline_price = EXCLUDED.baseline_price,
+                    baseline_volume = EXCLUDED.baseline_volume,
+                    daily_start_price = EXCLUDED.daily_start_price,
+                    daily_start_date = EXCLUDED.daily_start_date,
+                    weekly_start_price = EXCLUDED.weekly_start_price,
+                    weekly_start_date = EXCLUDED.weekly_start_date,
+                    monthly_start_price = EXCLUDED.monthly_start_price,
+                    monthly_start_date = EXCLUDED.monthly_start_date
             """, (sym, price, price, day_key, price, week_key, price, month_key))
             conn.commit()
             d_start = w_start = m_start = price
@@ -5282,16 +4656,20 @@ def api_stocks_notifications():
         return jsonify({"alerts": [], "unread": 0, "last_scan": 0})
     with _stock_db_lock:
         conn = get_stock_db()
-        conn.row_factory = sqlite3.Row
+        conn.row_factory = dict
         c = conn.cursor()
         c.execute("SELECT * FROM stock_alerts_log ORDER BY created_at DESC LIMIT 30")
         rows = [dict(r) for r in c.fetchall()]
         c.execute("SELECT COUNT(*) FROM stock_alerts_log WHERE read_at IS NULL")
-        unread = c.fetchone()[0]
+        cnt_row = c.fetchone()
+        unread = cnt_row[0] if not isinstance(cnt_row, dict) else list(cnt_row.values())[0]
         c.execute("SELECT last_scan FROM stock_scan_state WHERE id=1")
         srow = c.fetchone()
         conn.close()
-    return jsonify({"alerts": rows, "unread": unread, "last_scan": srow[0] if srow else 0})
+    last_scan_val = 0
+    if srow:
+        last_scan_val = srow[0] if not isinstance(srow, dict) else srow.get("last_scan", 0)
+    return jsonify({"alerts": rows, "unread": unread, "last_scan": last_scan_val})
 
 @app.route("/api/stocks/notifications/read", methods=["POST"])
 @login_required
@@ -5327,7 +4705,7 @@ def api_notifications():
         return jsonify({"alerts": [], "unread": 0, "last_scan": _last_scan_time})
     with _db_lock:
         conn = get_db()
-        conn.row_factory = sqlite3.Row
+        conn.row_factory = dict
         c = conn.cursor()
         c.execute("""SELECT * FROM alerts_log
                      WHERE user_id IS NULL OR user_id=?
@@ -5335,11 +4713,15 @@ def api_notifications():
         rows = [dict(r) for r in c.fetchall()]
         c.execute("""SELECT COUNT(*) FROM alerts_log
                      WHERE read_at IS NULL AND (user_id IS NULL OR user_id=?)""", (session["user_id"],))
-        unread = c.fetchone()[0]
+        cnt_row = c.fetchone()
+        unread = cnt_row[0] if not isinstance(cnt_row, dict) else list(cnt_row.values())[0]
         c.execute("SELECT last_scan FROM scan_state WHERE id=1")
         srow = c.fetchone()
         conn.close()
-    last_scan = (srow[0] if srow and srow[0] else 0) or _last_scan_time
+    srow_val = 0
+    if srow:
+        srow_val = srow[0] if not isinstance(srow, dict) else srow.get("last_scan", 0)
+    last_scan = (srow_val if srow_val else 0) or _last_scan_time
     return jsonify({"alerts": rows, "unread": unread, "last_scan": last_scan})
 
 @app.route("/api/notifications/read", methods=["POST"])
