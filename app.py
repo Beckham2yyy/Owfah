@@ -3857,7 +3857,7 @@ function sChartUrl(sym) {
 function renderStockWatchlist() {
   const el = document.getElementById('sWatchlistBody');
   if (!stockState.watchlist.length) {
-    el.innerHTML = '<div class="empty-state">Watchlist is empty.<br>Watched symbols get tighter thresholds (0.5% stocks, 0.1% FX).</div>';
+    el.innerHTML = '<div class="empty-state">Watchlist is empty.</div>';
     return;
   }
   el.innerHTML = stockState.watchlist.map(w => {
@@ -4182,10 +4182,9 @@ def stocks_dashboard():
     content = f"""
     <section class="dash-hero container fade-in">
       <h1>Stock Desk — {name}</h1>
-      <p>Equities, commodities (Gold, Silver, WTI Oil), and Forex pairs with priority watchlists, multi-day bookmark confirmations, and timeframe profiling.</p>
+      <p>Equities, commodities, and Forex pairs with watchlists, bookmarks, and multi-timeframe tracking.</p>
       <div class="status-row">
         <span class="status-pill"><span class="dot"></span>Stock scanner active</span>
-        <span class="status-pill muted"><span class="dot"></span>Thresholds: 1.0% stocks · 0.2% FX (0.5% / 0.1% watched)</span>
         <span class="status-pill muted"><span class="dot"></span>Scanning every 60s</span>
       </div>
     </section>
@@ -4202,7 +4201,7 @@ def stocks_dashboard():
         </div>
 
         <div class="dash-card glass">
-          <h3><span><span class="label-icon">📌</span>Multi-Day Bookmarks</span></h3>
+          <h3><span><span class="label-icon">📌</span>Bookmarks</span></h3>
           <div class="watch-form">
             <input type="text" id="sBookmarkInput" placeholder="NVDA, TSLA, GBP/USD" />
             <button id="sBookmarkAdd">+ Bookmark</button>
