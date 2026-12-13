@@ -2482,6 +2482,36 @@ nav {
   color: #fff; box-shadow: var(--glass-highlight), var(--shadow-soft);
 }
 
+/* ===== NAV MENU (line button + dropdown) ===== */
+.nav-menu-wrap { position: relative; display: flex; align-items: center; }
+.nav-menu-btn {
+  background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12);
+  color: var(--text-soft); padding: 0.48rem 0.72rem; border-radius: 999px;
+  cursor: pointer; font-size: 1.15rem; line-height: 1;
+  transition: all 0.25s; display: inline-flex; align-items: center; justify-content: center;
+  font-family: 'Inter', sans-serif;
+}
+.nav-menu-btn:hover { background: rgba(255,255,255,0.1); color: #fff; transform: translateY(-1px); }
+.nav-menu-panel {
+  position: absolute; top: calc(100% + 10px); right: 0;
+  min-width: 210px; background: rgba(9, 11, 18, 0.96);
+  backdrop-filter: blur(28px) saturate(140%); -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.13); border-radius: 16px;
+  box-shadow: var(--glass-highlight), 0 20px 50px -10px rgba(0,0,0,0.85);
+  padding: 0.55rem; display: none; z-index: 220;
+  flex-direction: column; gap: 0.2rem;
+}
+.nav-menu-panel.show { display: flex; animation: soft-enter 0.2s ease; }
+.nav-menu-panel a {
+  text-decoration: none; color: var(--text-soft); font-weight: 500; font-size: 0.9rem;
+  padding: 0.62rem 1rem; border-radius: 11px; transition: all 0.2s;
+  display: block; border: 1px solid transparent;
+}
+.nav-menu-panel a:hover, .nav-menu-panel a.active {
+  background: rgba(255, 255, 255, 0.08); color: #fff;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
 main { padding-top: 96px; min-height: 100vh; }
 .container { max-width: 1120px; margin: 0 auto; padding: 0 1.75rem; }
 
@@ -3010,6 +3040,21 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     });
   }
+
+  // Nav menu (line button) toggle
+  const menuBtn = document.getElementById('navMenuBtn');
+  const menuPanel = document.getElementById('navMenuPanel');
+  if (menuBtn && menuPanel) {
+    menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      menuPanel.classList.toggle('show');
+    });
+    document.addEventListener('click', (e) => {
+      if (!menuPanel.contains(e.target) && e.target !== menuBtn) {
+        menuPanel.classList.remove('show');
+      }
+    });
+  }
 });
 """
 
@@ -3038,12 +3083,17 @@ def base(title, active, content, extra_js=""):
     if logged_in:
         bell = bell_html() if active in ("dashboard", "stocks") else ""
         nav_items = f"""
-        <li><a href="/" class="{'active' if active == 'home' else ''}">Home</a></li>
-        <li><a href="/select" class="{'active' if active == 'select' else ''}">Switch</a></li>
-        <li><a href="/dashboard" class="{'active' if active == 'dashboard' else ''}">Crypto</a></li>
-        <li><a href="/stocks" class="{'active' if active == 'stocks' else ''}">Stocks</a></li>
-        <li><a href="/toolkit" class="{'active' if active == 'toolkit' else ''}">Journal & Calc</a></li>
-        <li><a href="/wins" class="{'active' if active == 'wins' else ''}">Weekly Wins</a></li>
+        <li class="nav-menu-wrap">
+          <button class="nav-menu-btn" id="navMenuBtn" title="Menu" aria-label="Open menu">☰</button>
+          <div class="nav-menu-panel" id="navMenuPanel">
+            <a href="/" class="{'active' if active == 'home' else ''}">Home</a>
+            <a href="/select" class="{'active' if active == 'select' else ''}">Switch</a>
+            <a href="/dashboard" class="{'active' if active == 'dashboard' else ''}">Crypto</a>
+            <a href="/stocks" class="{'active' if active == 'stocks' else ''}">Stocks</a>
+            <a href="/toolkit" class="{'active' if active == 'toolkit' else ''}">Journal & Calc</a>
+            <a href="/wins" class="{'active' if active == 'wins' else ''}">Weekly Wins</a>
+          </div>
+        </li>
         {bell}
         <li><a href="/logout">Logout</a></li>
         """
@@ -3517,7 +3567,7 @@ async function loadNews() {
   }
   el.innerHTML = arts.map(a => `
     <div class="mini-row">
-      <a href="${hEsc(a.url)}" target="_blank">${hEsc(a.headline)}</a>
+      <a href="\( {hEsc(a.url)}" target="_blank"> \){hEsc(a.headline)}</a>
       <div style="font-size:0.73rem; color:var(--text-muted); margin-top:0.2rem;">${hEsc(a.source)}</div>
     </div>
   `).join('');
@@ -3642,7 +3692,7 @@ function timeAgo(ts) {
 function renderTimeframes() {
   const el = document.getElementById('tfChips');
   el.innerHTML = TF_LIST.map(t =>
-    `<div class="chip ${t===state.timeframe?'active':''}" data-tf="${t}">${t}</div>`
+    `<div class="chip \( {t===state.timeframe?'active':''}" data-tf=" \){t}">${t}</div>`
   ).join('');
   el.querySelectorAll('.chip').forEach(chip => {
     chip.addEventListener('click', async () => {
@@ -3659,7 +3709,7 @@ function renderTimeframes() {
 function renderExchanges() {
   const el = document.getElementById('exChips');
   el.innerHTML = EX_LIST.map(e =>
-    `<div class="chip ${state.exchanges.includes(e)?'active':''}" data-ex="${e}">${e}</div>`
+    `<div class="chip \( {state.exchanges.includes(e)?'active':''}" data-ex=" \){e}">${e}</div>`
   ).join('');
   el.querySelectorAll('.chip').forEach(chip => {
     chip.addEventListener('click', async () => {
@@ -3683,13 +3733,13 @@ function renderWatchlist() {
     const up = chg >= 0;
     const itemTf = w.timeframe || state.timeframe;
     const meta = w.price
-      ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">$${fmtPrice(w.price)} <span style="color:${up?'#4ade80':'#f87171'}; font-weight:600;">${up?'▲':'▼'} ${chg.toFixed(2)}%</span> · Vol ${fmtNum(w.volume||0)}${w.poc?' · POC $'+fmtPrice(w.poc):''}</div>`
+      ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">\[ {fmtPrice(w.price)} <span style="color:\( {up?'#4ade80':'#f87171'}; font-weight:600;"> \){up?'▲':'▼'} ${chg.toFixed(2)}%</span> · Vol \( {fmtNum(w.volume||0)} \){w.poc?' · POC $'+fmtPrice(w.poc):''}</div>`
       : '';
-    const tfOpts = TF_LIST.map(t => `<option value="${t}" ${t===itemTf?'selected':''}>${t}</option>`).join('');
-    return `<div class="watch-item"><div><b>${esc(w.symbol)}</b><span class="tag">${esc(w.exchange)}</span>${meta}</div>
+    const tfOpts = TF_LIST.map(t => `<option value="${t}" \( {t===itemTf?'selected':''}> \){t}</option>`).join('');
+    return `<div class="watch-item"><div><b>\( {esc(w.symbol)}</b><span class="tag"> \){esc(w.exchange)}</span>${meta}</div>
      <div style="display:flex; gap:0.35rem; align-items:center;">
-       <select data-wt-tf="${esc(w.symbol)}" title="Item Timeframe" style="padding:0.22rem 0.4rem; font-size:0.74rem; border-radius:7px;">${tfOpts}</select>
-       <button data-sig="${esc(w.symbol)}" data-ex="${esc(w.exchange)}" title="Inspect OWFAH Opportunity" style="color:#c4b5fd;">&#128269;</button>
+       <select data-wt-tf="\( {esc(w.symbol)}" title="Item Timeframe" style="padding:0.22rem 0.4rem; font-size:0.74rem; border-radius:7px;"> \){tfOpts}</select>
+       <button data-sig="\( {esc(w.symbol)}" data-ex=" \){esc(w.exchange)}" title="Inspect OWFAH Opportunity" style="color:#c4b5fd;">&#128269;</button>
        <button data-sym="${esc(w.symbol)}" title="Remove">&times;</button>
      </div></div>`;
   }).join('');
@@ -3724,8 +3774,8 @@ async function loadWatchlist() {
 function renderSignalBox(box, sig, price, symbol, exchange) {
   const families = sig.families || {};
   const famStr = Object.entries(families).map(([k,v]) => (v?'✅ ':'⬜ ') + k).join('  ');
-  const wallB = sig.wall_bid ? `B ${sig.wall_bid.vol.toFixed(1)}@${fmtPrice(sig.wall_bid.price)}` : '—';
-  const wallA = sig.wall_ask ? `A ${sig.wall_ask.vol.toFixed(1)}@${fmtPrice(sig.wall_ask.price)}` : '—';
+  const wallB = sig.wall_bid ? `B \( {sig.wall_bid.vol.toFixed(1)}@ \){fmtPrice(sig.wall_bid.price)}` : '—';
+  const wallA = sig.wall_ask ? `A \( {sig.wall_ask.vol.toFixed(1)}@ \){fmtPrice(sig.wall_ask.price)}` : '—';
   const tv = (exchange === 'binance_fut') ? `https://www.tradingview.com/chart/?symbol=BINANCE:${symbol}.P`
            : (exchange === 'gateio_fut') ? `https://www.tradingview.com/chart/?symbol=GATEIO:${symbol.replace(/_/g,'')}.P`
            : (exchange === 'mexc_fut') ? `https://www.tradingview.com/chart/?symbol=MEXC:${symbol.replace(/_/g,'')}.P`
@@ -3735,20 +3785,20 @@ function renderSignalBox(box, sig, price, symbol, exchange) {
                  : sig.signal === 'SHORT' ? 'BEARISH OPPORTUNITY (SHORT)'
                  : 'NO EDGE / WAIT';
   box.innerHTML = `
-    <div class="sig-row"><span>Agent Opportunity</span><span class="sig-signal ${esc(sig.signal||'NO-TRADE').replace(' ','-')}">${esc(oppLabel)}</span></div>
+    <div class="sig-row"><span>Agent Opportunity</span><span class="sig-signal \( {esc(sig.signal||'NO-TRADE').replace(' ','-')}"> \){esc(oppLabel)}</span></div>
     <div class="sig-row"><span>Confluence</span><span><b>${sig.score||0}/5</b> ${sig.details ? '· ' + esc(sig.details) : ''}</span></div>
     <div class="sig-row"><span>Families</span><span style="text-align:right; font-size:0.8rem;">${famStr}</span></div>
-    <div class="sig-row"><span>VWAP</span><span>${sig.vwap ? '$'+fmtPrice(sig.vwap) : 'N/A'}</span></div>
-    <div class="sig-row"><span>POC / VAH / VAL</span><span>${sig.poc ? '$'+fmtPrice(sig.poc)+' / $'+fmtPrice(sig.vah)+' / $'+fmtPrice(sig.val) : 'N/A'}</span></div>
+    <div class="sig-row"><span>VWAP</span><span>\( {sig.vwap ? ' \)'+fmtPrice(sig.vwap) : 'N/A'}</span></div>
+    <div class="sig-row"><span>POC / VAH / VAL</span><span>\( {sig.poc ? ' \)'+fmtPrice(sig.poc)+' / $'+fmtPrice(sig.vah)+' / $'+fmtPrice(sig.val) : 'N/A'}</span></div>
     <div class="sig-row"><span>Footprint</span><span>${sig.footprint !== undefined ? sig.footprint.toFixed(3) : 'N/A'}</span></div>
     <div class="sig-row"><span>CVD</span><span>${sig.cvd !== undefined ? fmtNum(sig.cvd) : 'N/A'}</span></div>
     <div class="sig-row"><span>Δ-Vol %</span><span>${sig.delta_vol_pct ? sig.delta_vol_pct.toFixed(1)+'%' : 'N/A'}</span></div>
     <div class="sig-row"><span>Max / Min Δ</span><span>${sig.max_delta ? fmtNum(sig.max_delta)+' / '+fmtNum(sig.min_delta) : 'N/A'}</span></div>
     <div class="sig-row"><span>Walls (B / A)</span><span>${wallB} / ${wallA}</span></div>
-    <div class="sig-row"><span>ATR(14)</span><span>${sig.atr ? '$'+fmtPrice(sig.atr) : 'N/A'}</span></div>
+    <div class="sig-row"><span>ATR(14)</span><span>\( {sig.atr ? ' \)'+fmtPrice(sig.atr) : 'N/A'}</span></div>
     <div class="sig-row" style="padding-top:0.5rem; gap:0.45rem; justify-content:flex-start;">
       <a href="${tv}" target="_blank" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">📊 Chart</a>
-      <a href="/toolkit?symbol=${encodeURIComponent(symbol)}&entry=${encodeURIComponent(price||0)}" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">🧮 Size & Log</a>
+      <a href="/toolkit?symbol=\( {encodeURIComponent(symbol)}&entry= \){encodeURIComponent(price||0)}" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">🧮 Size & Log</a>
     </div>
   `;
 }
@@ -3781,8 +3831,8 @@ window.__openSignalFor = async function(w) {
   const up = (r.price||0) >= (sig.poc||0);
   el.innerHTML = `<div class="alert-card">
     <div class="alert-head">
-      <div class="alert-sym">${esc(w.symbol)} <span class="alert-ex">${esc(exchange.replace('_fut',''))}</span></div>
-      <div class="alert-change ${up?'up':'down'}">$${fmtPrice(r.price||0)}</div>
+      <div class="alert-sym">\( {esc(w.symbol)} <span class="alert-ex"> \){esc(exchange.replace('_fut',''))}</span></div>
+      <div class="alert-change ${up?'up':'down'}"> \]{fmtPrice(r.price||0)}</div>
     </div>
     <div class="signal-detail show" id="sig-multi"></div>
   </div>`;
@@ -3817,13 +3867,13 @@ async function loadNotifications(silent) {
     bellBody.innerHTML = items.map(a => {
       const unreadCls = a.read_at ? '' : 'unread';
       const sigCls = (a.signal || 'NO-TRADE').replace(' ', '-');
-      return `<div class="bell-item ${unreadCls}" data-id="${a.id}">
+      return `<div class="bell-item \( {unreadCls}" data-id=" \){a.id}">
         <div class="bell-head">
-          <div class="bell-sym">${esc(a.symbol)} <span class="alert-ex">${esc(a.exchange.replace('_fut',''))}</span></div>
+          <div class="bell-sym">\( {esc(a.symbol)} <span class="alert-ex"> \){esc(a.exchange.replace('_fut',''))}</span></div>
           <div class="bell-time">${timeAgo(a.created_at)}</div>
         </div>
         <div class="bell-meta">
-          <span class="sig-signal ${sigCls}">${esc(a.signal)}</span>
+          <span class="sig-signal \( {sigCls}"> \){esc(a.signal)}</span>
           · Confluence <b>${a.score}/5</b>
           ${a.details ? ' · ' + esc(a.details) : ''}
           ${a.kind !== 'owfah' ? ' · <b style="color:#e879f9;">' + esc(a.kind) + '</b>' : ''}
@@ -4011,12 +4061,12 @@ function renderStockWatchlist() {
     const sym = w.symbol;
     const priceStr = w.price ? sFmtPrice(sym, w.price) : '';
     const dStr = (w.daily_pct !== null && w.daily_pct !== undefined)
-      ? `<span style="color:${w.daily_pct>=0?'#4ade80':'#f87171'}; font-weight:600;">${sFmtPct(w.daily_pct)}</span>`
+      ? `<span style="color:\( {w.daily_pct>=0?'#4ade80':'#f87171'}; font-weight:600;"> \){sFmtPct(w.daily_pct)}</span>`
       : '';
     const tfBadge = w.supported_tf ? `<span class="tag">${sEsc(w.supported_tf)}</span>` : `<span class="tag" style="opacity:0.55;" title="Intraday candles not available">TF N/A</span>`;
     const meta = priceStr ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">${priceStr} ${dStr}</div>` : '';
     return `<div class="watch-item">
-      <div><b>${sEsc(sym)}</b><span class="tag">${sEsc(w.type || 'asset')}</span>${tfBadge}${meta}</div>
+      <div><b>\( {sEsc(sym)}</b><span class="tag"> \){sEsc(w.type || 'asset')}</span>\( {tfBadge} \){meta}</div>
       <div style="display:flex; gap:0.35rem; align-items:center;">
         <button data-trend="${sEsc(sym)}" title="Trend Breakdown" style="color:#c4b5fd;">&#128202;</button>
         <button data-unwatch="${sEsc(sym)}" title="Remove">&times;</button>
@@ -4052,16 +4102,16 @@ function renderStockBookmarks() {
     let lastStr = '';
     if (b.last_price !== null && b.last_price !== undefined && b.last_change !== null) {
       const up = b.last_change >= 0;
-      lastStr = `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">Last: ${sFmtPrice(sym, b.last_price)} <span style="color:${up?'#4ade80':'#f87171'}; font-weight:600;">${sFmtPct(b.last_change)}</span> (${sEsc(b.last_direction || '')})</div>`;
+      lastStr = `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.2rem;">Last: \( {sFmtPrice(sym, b.last_price)} <span style="color: \){up?'#4ade80':'#f87171'}; font-weight:600;">\( {sFmtPct(b.last_change)}</span> ( \){sEsc(b.last_direction || '')})</div>`;
     }
     let histStr = '';
     if (b.history && b.history.length) {
       histStr = '<div style="font-size:0.72rem; color:var(--text-muted); margin-top:0.22rem;">History: ' +
-        b.history.map(h => `${sEsc(h.day)} <b style="color:${h.change_pct>=0?'#4ade80':'#f87171'};">${sFmtPct(h.change_pct)}</b>`).join(' · ') +
+        b.history.map(h => `\( {sEsc(h.day)} <b style="color: \){h.change_pct>=0?'#4ade80':'#f87171'};">${sFmtPct(h.change_pct)}</b>`).join(' · ') +
         '</div>';
     }
     return `<div class="watch-item" style="align-items:flex-start;">
-      <div><b>${sEsc(sym)}</b>${lastStr}${histStr}</div>
+      <div><b>\( {sEsc(sym)}</b> \){lastStr}${histStr}</div>
       <div style="display:flex; gap:0.35rem; align-items:center;">
         <button data-btrend="${sEsc(sym)}" title="Trend Breakdown" style="color:#c4b5fd;">&#128202;</button>
         <button data-unbm="${sEsc(sym)}" title="Remove">&times;</button>
@@ -4102,14 +4152,14 @@ async function inspectTrend(symbol) {
   body.innerHTML = `
     <div class="alert-card">
       <div class="alert-head">
-        <div class="alert-sym">${sEsc(r.symbol)} <span class="alert-ex">${sEsc(r.asset_type)}</span></div>
+        <div class="alert-sym">\( {sEsc(r.symbol)} <span class="alert-ex"> \){sEsc(r.asset_type)}</span></div>
         <div class="alert-change up">${sFmtPrice(r.symbol, r.price)}</div>
       </div>
       <div class="signal-detail show">
-        <div class="sig-row"><span>Daily</span><span style="color:${dColor}; font-weight:600;">${sFmtPct(r.daily_pct)}</span></div>
-        <div class="sig-row"><span>Weekly</span><span style="color:${wColor}; font-weight:600;">${sFmtPct(r.weekly_pct)}</span></div>
-        <div class="sig-row"><span>Monthly</span><span style="color:${mColor}; font-weight:600;">${sFmtPct(r.monthly_pct)}</span></div>
-        ${r.classification ? `<div class="sig-row"><span>Character</span><span><b>${sEsc(r.classification)}</b></span></div>` : ''}
+        <div class="sig-row"><span>Daily</span><span style="color:\( {dColor}; font-weight:600;"> \){sFmtPct(r.daily_pct)}</span></div>
+        <div class="sig-row"><span>Weekly</span><span style="color:\( {wColor}; font-weight:600;"> \){sFmtPct(r.weekly_pct)}</span></div>
+        <div class="sig-row"><span>Monthly</span><span style="color:\( {mColor}; font-weight:600;"> \){sFmtPct(r.monthly_pct)}</span></div>
+        \( {r.classification ? `<div class="sig-row"><span>Character</span><span><b> \){sEsc(r.classification)}</b></span></div>` : ''}
         <div class="sig-row" style="padding-top:0.55rem; gap:0.5rem; justify-content:flex-start;">
           <a href="${sChartUrl(r.symbol)}" target="_blank" class="btn btn-secondary" style="padding:0.32rem 0.85rem; font-size:0.78rem;">📊 Chart</a>
           <button class="btn btn-secondary" style="padding:0.32rem 0.85rem; font-size:0.78rem;" onclick="quickWatch('${sEsc(r.symbol)}')">⭐ Watch</button>
@@ -4146,11 +4196,11 @@ async function loadFxPairs() {
     return `<div class="alert-card">
       <div class="alert-head">
         <div class="alert-sym">${title}</div>
-        <span class="sig-signal ${isLong ? 'LONG' : 'SHORT'}">${sEsc(entry.pair)}</span>
+        <span class="sig-signal \( {isLong ? 'LONG' : 'SHORT'}"> \){sEsc(entry.pair)}</span>
       </div>
       <div class="alert-meta">
-        <span>${sEsc(entry.base)}: <b>${Number(entry.base_ratio).toFixed(2)}x</b> avg</span>
-        <span>${sEsc(entry.quote)}: <b>${Number(entry.quote_ratio).toFixed(2)}x</b> avg</span>
+        <span>\( {sEsc(entry.base)}: <b> \){Number(entry.base_ratio).toFixed(2)}x</b> avg</span>
+        <span>\( {sEsc(entry.quote)}: <b> \){Number(entry.quote_ratio).toFixed(2)}x</b> avg</span>
         <span>Score: <b>${Number(entry.score).toFixed(2)}</b></span>
       </div>
       <div class="alert-actions">
@@ -4174,25 +4224,25 @@ async function loadStockAlertsFeed() {
     return `<div class="alert-card">
       <div class="alert-head">
         <div class="alert-sym">
-          ${a.watched ? '⭐ ' : ''}${a.bookmarked ? '📌 ' : ''}${sEsc(a.symbol)}
+          \( {a.watched ? '⭐ ' : ''} \){a.bookmarked ? '📌 ' : ''}${sEsc(a.symbol)}
           <span class="alert-ex">${sEsc(a.asset_type)}</span>
-          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'UPSIDE MOVE' : 'DOWNSIDE MOVE'}</span>
+          <span class="sig-signal \( {isSpike ? 'LONG' : 'SHORT'}"> \){isSpike ? 'UPSIDE MOVE' : 'DOWNSIDE MOVE'}</span>
         </div>
-        <div class="alert-change ${isSpike ? 'up' : 'down'}">${sFmtPrice(a.symbol, a.price)} (${sFmtPct(a.change_pct)})</div>
+        <div class="alert-change \( {isSpike ? 'up' : 'down'}"> \){sFmtPrice(a.symbol, a.price)} (${sFmtPct(a.change_pct)})</div>
       </div>
       <div class="alert-meta">
         <span>Daily: <b>${sFmtPct(a.daily_pct)}</b></span>
         <span>Weekly: <b>${sFmtPct(a.weekly_pct)}</b></span>
         <span>Monthly: <b>${sFmtPct(a.monthly_pct)}</b></span>
-        ${a.volume ? `<span>Vol: <b>${Number(a.volume).toLocaleString()}</b></span>` : ''}
+        \( {a.volume ? `<span>Vol: <b> \){Number(a.volume).toLocaleString()}</b></span>` : ''}
         <span>${sTimeAgo(a.created_at)}</span>
       </div>
-      ${a.tf_label ? `<div style="font-size:0.8rem; color:#c4b5fd; margin-bottom:0.4rem;">${sEsc(a.tf_label)}</div>` : ''}
-      ${a.confirmation ? `<div style="font-size:0.82rem; color:#4ade80; font-weight:600; margin-bottom:0.5rem;">${sEsc(a.confirmation)}</div>` : ''}
+      \( {a.tf_label ? `<div style="font-size:0.8rem; color:#c4b5fd; margin-bottom:0.4rem;"> \){sEsc(a.tf_label)}</div>` : ''}
+      \( {a.confirmation ? `<div style="font-size:0.82rem; color:#4ade80; font-weight:600; margin-bottom:0.5rem;"> \){sEsc(a.confirmation)}</div>` : ''}
       <div class="alert-actions">
         <a href="${sChartUrl(a.symbol)}" target="_blank" class="btn btn-secondary">📊 Chart</a>
-        ${!a.watched ? `<button class="btn btn-secondary" onclick="quickWatch('${sEsc(a.symbol)}')">⭐ Watch</button>` : ''}
-        ${!a.bookmarked ? `<button class="btn btn-secondary" onclick="quickBookmark('${sEsc(a.symbol)}')">📌 Bookmark</button>` : ''}
+        \( {!a.watched ? `<button class="btn btn-secondary" onclick="quickWatch(' \){sEsc(a.symbol)}')">⭐ Watch</button>` : ''}
+        \( {!a.bookmarked ? `<button class="btn btn-secondary" onclick="quickBookmark(' \){sEsc(a.symbol)}')">📌 Bookmark</button>` : ''}
       </div>
     </div>`;
   }).join('');
@@ -4225,14 +4275,14 @@ async function loadStockNotifications(silent) {
     sBellBody.innerHTML = items.map(a => {
       const unreadCls = a.read_at ? '' : 'unread';
       const isSpike = a.direction === 'spike';
-      return `<div class="bell-item ${unreadCls}" data-id="${a.id}">
+      return `<div class="bell-item \( {unreadCls}" data-id=" \){a.id}">
         <div class="bell-head">
-          <div class="bell-sym">${sEsc(a.symbol)} <span class="alert-ex">${sEsc(a.asset_type)}</span></div>
+          <div class="bell-sym">\( {sEsc(a.symbol)} <span class="alert-ex"> \){sEsc(a.asset_type)}</span></div>
           <div class="bell-time">${sTimeAgo(a.created_at)}</div>
         </div>
         <div class="bell-meta">
-          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'UPSIDE' : 'DOWNSIDE'}</span>
-          · <b>${sFmtPrice(a.symbol, a.price)}</b> (${sFmtPct(a.change_pct)})
+          <span class="sig-signal \( {isSpike ? 'LONG' : 'SHORT'}"> \){isSpike ? 'UPSIDE' : 'DOWNSIDE'}</span>
+          · <b>\( {sFmtPrice(a.symbol, a.price)}</b> ( \){sFmtPct(a.change_pct)})
         </div>
       </div>`;
     }).join('');
@@ -4459,7 +4509,7 @@ async function loadJournal() {
     <div class="calc-out-box" style="margin-bottom:1rem;">
       <div><div class="calc-stat-label">Logged Trades</div><div class="calc-stat-val">${totalCount}</div></div>
       <div><div class="calc-stat-label">Win Rate</div><div class="calc-stat-val">${winRate}%</div></div>
-      <div><div class="calc-stat-label">Net P&amp;L</div><div class="calc-stat-val" style="color:${totalPnl>=0?'#4ade80':'#f87171'};">${totalPnl>=0?'+':''}$${totalPnl.toFixed(2)}</div></div>
+      <div><div class="calc-stat-label">Net P&amp;L</div><div class="calc-stat-val" style="color:\( {totalPnl>=0?'#4ade80':'#f87171'};"> \){totalPnl>=0?'+':''}\[ {totalPnl.toFixed(2)}</div></div>
     </div>
   `;
 
@@ -4476,9 +4526,9 @@ async function loadJournal() {
         <div class="alert-sym">
           ${tEsc(e.symbol)}
           <span class="alert-ex">${tEsc(e.market)}</span>
-          <span class="sig-signal ${e.side === 'SHORT' ? 'SHORT' : 'LONG'}">${tEsc(e.side)}</span>
+          <span class="sig-signal \( {e.side === 'SHORT' ? 'SHORT' : 'LONG'}"> \){tEsc(e.side)}</span>
         </div>
-        <div class="alert-change ${up ? 'up' : 'down'}">${up ? '+' : ''}$${pnl.toFixed(2)} (${Number(e.pnl_pct||0) >= 0 ? '+' : ''}${Number(e.pnl_pct||0).toFixed(2)}%)</div>
+        <div class="alert-change \( {up ? 'up' : 'down'}"> \){up ? '+' : ''} \]{pnl.toFixed(2)} (\( {Number(e.pnl_pct||0) >= 0 ? '+' : ''} \){Number(e.pnl_pct||0).toFixed(2)}%)</div>
       </div>
       <div class="alert-meta">
         <span>Entry: <b>${Number(e.entry_price||0)}</b></span>
@@ -4486,7 +4536,7 @@ async function loadJournal() {
         <span>Size: <b>${Number(e.position_size||0)}</b></span>
         <span>${tTimeAgo(e.created_at)}</span>
       </div>
-      ${e.setup_notes ? `<div style="font-size:0.83rem; color:var(--text-soft); margin-bottom:0.5rem;">${tEsc(e.setup_notes)}</div>` : ''}
+      \( {e.setup_notes ? `<div style="font-size:0.83rem; color:var(--text-soft); margin-bottom:0.5rem;"> \){tEsc(e.setup_notes)}</div>` : ''}
       <div class="alert-actions">
         <button class="btn btn-secondary" data-del-j="${e.id}">Delete</button>
       </div>
@@ -4679,7 +4729,7 @@ async function loadWins() {
           <span class="alert-ex">${wEsc(w.market)}</span>
           <span class="sig-signal LONG">${wEsc(w.week_key)}</span>
         </div>
-        <div class="alert-change ${up ? 'up' : 'down'}">${up ? '+' : ''}${pct.toFixed(2)}%</div>
+        <div class="alert-change \( {up ? 'up' : 'down'}"> \){up ? '+' : ''}${pct.toFixed(2)}%</div>
       </div>
       <div class="alert-meta">
         <span>Opportunity Tag: <b>${wEsc(w.outcome_label || 'Opportunity Captured')}</b></span>
