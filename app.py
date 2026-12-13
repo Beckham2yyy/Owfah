@@ -241,7 +241,6 @@ def _adapt_sql(sql: str) -> str:
     s = s.replace("INSERT OR IGNORE INTO", "INSERT INTO")
     s = s.replace("INSERT OR REPLACE INTO", "REPLACE INTO")
     if s.startswith("REPLACE INTO "):
-        # Convert simple REPLACE INTO table (cols) VALUES (...) -> INSERT INTO table (cols) VALUES (...) ON CONFLICT DO NOTHING
         s = "INSERT INTO " + s[len("REPLACE INTO "):]
         if "ON CONFLICT" not in s.upper():
             s = s + " ON CONFLICT DO NOTHING"
@@ -344,6 +343,9 @@ def init_db():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_chat_id TEXT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_platform INTEGER DEFAULT 1",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_telegram INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS region TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS region_allowed INTEGER DEFAULT 0",
         ]:
             try:
                 c.execute(col_sql)
@@ -393,6 +395,36 @@ def init_db():
             last_count INTEGER DEFAULT 0
         )""")
         c.execute("INSERT INTO scan_state (id, last_scan, last_count) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING")
+
+        # Trading Journal table
+        c.execute("""CREATE TABLE IF NOT EXISTS trading_journal (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            market TEXT DEFAULT 'crypto',
+            side TEXT DEFAULT 'LONG',
+            entry_price REAL DEFAULT 0,
+            exit_price REAL DEFAULT 0,
+            position_size REAL DEFAULT 0,
+            pnl_amount REAL DEFAULT 0,
+            pnl_pct REAL DEFAULT 0,
+            setup_notes TEXT,
+            created_at INTEGER
+        )""")
+
+        # Weekly Wins Portal table
+        c.execute("""CREATE TABLE IF NOT EXISTS weekly_wins (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            author_name TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            market TEXT DEFAULT 'crypto',
+            outcome_label TEXT DEFAULT 'Opportunity Captured',
+            gain_pct REAL DEFAULT 0,
+            week_key TEXT NOT NULL,
+            story TEXT NOT NULL,
+            created_at INTEGER
+        )""")
 
         conn.commit()
         conn.close()
@@ -1307,7 +1339,7 @@ def process_stock_symbol(symbol, price):
         if price_growth >= spike_th:
             direction = "spike"
             message = (
-                f"{prefix}⛏️ COMMODITY SPIKE ALERT\n\n"
+                f"{prefix}⛏️ COMMODITY OPPORTUNITY (UPSIDE)\n\n"
                 f"Asset: {symbol}\n"
                 f"Price: ${price:.2f}\n"
                 f"Change: {price_growth:+.2f}%\n\n"
@@ -1318,7 +1350,7 @@ def process_stock_symbol(symbol, price):
         elif price_growth <= drop_th:
             direction = "drop"
             message = (
-                f"{prefix}⚠️ COMMODITY DROP ALERT\n\n"
+                f"{prefix}⚠️ COMMODITY OPPORTUNITY (DOWNSIDE)\n\n"
                 f"Asset: {symbol}\n"
                 f"Price: ${price:.2f}\n"
                 f"Change: {price_growth:+.2f}%\n\n"
@@ -1336,7 +1368,7 @@ def process_stock_symbol(symbol, price):
         if price_growth >= spike_th:
             direction = "spike"
             message = (
-                f"{prefix}💱 FOREX PAIR SPIKE ALERT\n\n"
+                f"{prefix}💱 FOREX PAIR OPPORTUNITY (UPSIDE)\n\n"
                 f"Pair: {symbol}\n"
                 f"Rate: {price:.4f}\n"
                 f"Change: {price_growth:+.2f}%\n\n"
@@ -1347,7 +1379,7 @@ def process_stock_symbol(symbol, price):
         elif price_growth <= drop_th:
             direction = "drop"
             message = (
-                f"{prefix}⚠️ FOREX PAIR DROP ALERT\n\n"
+                f"{prefix}⚠️ FOREX PAIR OPPORTUNITY (DOWNSIDE)\n\n"
                 f"Pair: {symbol}\n"
                 f"Rate: {price:.4f}\n"
                 f"Change: {price_growth:+.2f}%\n\n"
@@ -1374,7 +1406,7 @@ def process_stock_symbol(symbol, price):
         if price_growth >= spike_th:
             direction = "spike"
             message = (
-                f"{prefix}📈 STOCK SHARE SPIKE ALERT\n\n"
+                f"{prefix}📈 STOCK SHARE OPPORTUNITY (UPSIDE)\n\n"
                 f"Symbol: {symbol}\n"
                 f"Price: ${price:.2f}\n"
                 f"Change: {price_growth:+.2f}%\n"
@@ -1386,7 +1418,7 @@ def process_stock_symbol(symbol, price):
         else:
             direction = "drop"
             message = (
-                f"{prefix}📉 STOCK SHARE DROP ALERT\n\n"
+                f"{prefix}📉 STOCK SHARE OPPORTUNITY (DOWNSIDE)\n\n"
                 f"Symbol: {symbol}\n"
                 f"Price: ${price:.2f}\n"
                 f"Change: {price_growth:+.2f}%\n"
@@ -2047,7 +2079,7 @@ def calculate_owfah(deltas, volumes, footprint, klines, current_price, of_data=N
 # ALERT LOGGING + BACKGROUND SCANNER
 # =========================
 def log_alert(exchange, symbol, signal, score, details, price, change_pct, volume, timeframe, kind='owfah'):
-    """Persist a validated OWFAH alert with 1h cooldown (mirrors bot COOLDOWN)."""
+    """Persist a validated OWFAH opportunity with 1h cooldown (mirrors bot COOLDOWN)."""
     try:
         with _db_lock:
             conn = get_db()
@@ -2066,7 +2098,7 @@ def log_alert(exchange, symbol, signal, score, details, price, change_pct, volum
             conn.commit()
             conn.close()
         push_telegram_alert(
-            f"🚨 {exchange.upper()} {symbol} ({timeframe})\nSignal: {signal} · Score: {score}/5 ({details})\nPrice: {price:.4f} ({change_pct:+.2f}%)",
+            f"🎯 OWFAH MARKET AGENT · {exchange.upper()} {symbol} ({timeframe})\nOpportunity: {signal} · Confluence: {score}/5 ({details})\nPrice: {price:.4f} ({change_pct:+.2f}%)",
             tradingview_url(exchange, symbol),
         )
         return True
@@ -2325,6 +2357,42 @@ def get_user_settings(user_id):
     return (row[0] if row[0] in ALLOWED_TIMEFRAMES else DEFAULT_TIMEFRAME), (exs or ALL_EXCHANGES)
 
 # =========================
+# NEWS HELPERS
+# =========================
+def fetch_market_news(category="general", symbol=None):
+    articles = []
+    try:
+        if symbol:
+            clean_sym = symbol.replace("USDT", "").replace("/", "").strip().upper()
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            week_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+            r = safe_get(
+                "https://finnhub.io/api/v1/company-news",
+                params={"symbol": clean_sym, "from": week_ago, "to": today, "token": FINNHUB_API_KEY},
+                cache_ttl=300,
+            )
+        else:
+            finnhub_cat = "crypto" if category == "crypto" else "general"
+            r = safe_get(
+                "https://finnhub.io/api/v1/news",
+                params={"category": finnhub_cat, "token": FINNHUB_API_KEY},
+                cache_ttl=300,
+            )
+        if r is not None and r.status_code == 200 and isinstance(r.json(), list):
+            for item in r.json()[:15]:
+                articles.append({
+                    "headline": item.get("headline", ""),
+                    "summary": item.get("summary", ""),
+                    "source": item.get("source", "Market News"),
+                    "url": item.get("url", "#"),
+                    "datetime": item.get("datetime", int(time.time())),
+                    "category": item.get("category", category),
+                })
+    except Exception:
+        pass
+    return articles
+
+# =========================
 # CSS
 # =========================
 CSS = """
@@ -2402,7 +2470,7 @@ nav {
   width: 9px; height: 9px; background: linear-gradient(135deg, #8b5cf6, #ec4899, #38bdf8);
   border-radius: 50%; box-shadow: 0 0 12px rgba(167, 139, 250, 0.65);
 }
-.nav-links { display: flex; gap: 0.5rem; list-style: none; align-items: center; }
+.nav-links { display: flex; gap: 0.5rem; list-style: none; align-items: center; flex-wrap: wrap; }
 .nav-links a {
   text-decoration: none; color: var(--text-soft); font-weight: 500; font-size: 0.9rem;
   padding: 0.5rem 1.05rem; border-radius: 999px;
@@ -2447,7 +2515,7 @@ main { padding-top: 96px; min-height: 100vh; }
   background: linear-gradient(135deg, #f8fafc 0%, #c4b5fd 50%, #f0abfc 100%);
   -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
 }
-.hero p { font-size: 1.12rem; color: var(--text-muted); max-width: 520px; margin: 0 auto 2.5rem; }
+.hero p { font-size: 1.12rem; color: var(--text-muted); max-width: 580px; margin: 0 auto 2.5rem; }
 
 .btn {
   display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.9rem 1.9rem;
@@ -2524,8 +2592,22 @@ main { padding-top: 96px; min-height: 100vh; }
   border-color: rgba(167, 139, 250, 0.65); background: rgba(12, 14, 24, 0.78);
   box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22);
 }
+.input-group select option { background: #0c0e18; color: var(--text); }
 .input-group input::placeholder, .input-group textarea::placeholder { color: #525c72; }
 .btn-full { width: 100%; justify-content: center; margin-top: 0.5rem; }
+
+.policy-box {
+  padding: 0.9rem 1rem; border-radius: 14px;
+  background: rgba(139, 92, 246, 0.08); border: 1px solid rgba(167, 139, 250, 0.22);
+  display: flex; flex-direction: column; gap: 0.65rem;
+}
+.policy-check {
+  display: flex; align-items: flex-start; gap: 0.6rem;
+  font-size: 0.84rem; color: var(--text-soft); cursor: pointer; line-height: 1.45;
+}
+.policy-check input[type="checkbox"] {
+  width: 17px; height: 17px; margin-top: 2px; flex-shrink: 0; accent-color: #8b5cf6; cursor: pointer;
+}
 
 .oauth-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; margin-bottom: 0.5rem; }
 .oauth-btn {
@@ -2552,9 +2634,9 @@ footer { padding: 2.5rem 0 2rem; text-align: center; color: var(--text-muted); f
   background: linear-gradient(135deg, #f8fafc, #c4b5fd, #e879f9);
   -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
 }
-.auth-hero p { color: var(--text-muted); font-size: 0.98rem; max-width: 420px; margin: 0 auto; }
+.auth-hero p { color: var(--text-muted); font-size: 0.98rem; max-width: 480px; margin: 0 auto; }
 .auth-card {
-  max-width: 450px; margin: 2rem auto 4rem; padding: 2.4rem 2rem;
+  max-width: 470px; margin: 2rem auto 4rem; padding: 2.4rem 2rem;
   position: relative;
 }
 .auth-card::before {
@@ -2711,7 +2793,7 @@ footer { padding: 2.5rem 0 2rem; text-align: center; color: var(--text-muted); f
   color: var(--text); font-family: 'Inter', sans-serif; font-size: 0.86rem; outline: none;
 }
 .watch-form input:focus { border-color: rgba(167, 139, 250, 0.6); box-shadow: 0 0 0 3px rgba(139,92,246,0.2); }
-.watch-form select {
+.watch-form select, .watch-form textarea {
   padding: 0.58rem 0.7rem; border-radius: 11px; background: rgba(7,8,14,0.68);
   border: 1px solid rgba(255,255,255,0.12); color: var(--text); font-family: 'Inter', sans-serif;
   font-size: 0.84rem; outline: none; cursor: pointer;
@@ -2754,6 +2836,18 @@ footer { padding: 2.5rem 0 2rem; text-align: center; color: var(--text-muted); f
   cursor: pointer; transition: all 0.25s; display: inline-flex; align-items: center; gap: 0.3rem;
 }
 .refresh-btn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
+.calc-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem; margin-bottom: 1rem;
+}
+.calc-out-box {
+  padding: 0.9rem 1rem; border-radius: 14px;
+  background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.09);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem;
+}
+.calc-stat-label { font-size: 0.73rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.calc-stat-val { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 1.05rem; font-weight: 700; color: #f8fafc; margin-top: 0.15rem; }
 
 /* ===== MODE SELECTOR & HUB PANELS ===== */
 .mode-grid {
@@ -2948,6 +3042,8 @@ def base(title, active, content, extra_js=""):
         <li><a href="/select" class="{'active' if active == 'select' else ''}">Switch</a></li>
         <li><a href="/dashboard" class="{'active' if active == 'dashboard' else ''}">Crypto</a></li>
         <li><a href="/stocks" class="{'active' if active == 'stocks' else ''}">Stocks</a></li>
+        <li><a href="/toolkit" class="{'active' if active == 'toolkit' else ''}">Journal & Calc</a></li>
+        <li><a href="/wins" class="{'active' if active == 'wins' else ''}">Weekly Wins</a></li>
         {bell}
         <li><a href="/logout">Logout</a></li>
         """
@@ -2984,7 +3080,7 @@ def base(title, active, content, extra_js=""):
   </main>
 
   <footer>
-    <div class="container"><p>© 2026 Owfah · Market intelligence</p></div>
+    <div class="container"><p>© 2026 Owfah · Market agent & opportunity intelligence</p></div>
   </footer>
 
   <script>{JS}</script>
@@ -2993,74 +3089,74 @@ def base(title, active, content, extra_js=""):
 </html>"""
 
 # =========================
-# HOME (join removed)
+# HOME (OWFAH Market Agent positioning)
 # =========================
 @app.route("/")
 def home():
     content = """
     <section class="hero container fade-in">
-      <div class="hero-badge"><span></span>Live market signals</div>
-      <h1>Refined signals.<br>Clear direction.</h1>
-      <p>Owfah delivers clean Buy & Sell alerts for crypto and stocks — no noise, just liquid precision.</p>
+      <div class="hero-badge"><span></span>OWFAH Market Agent · Opportunity Finder</div>
+      <h1>Spot high-conviction opportunities.<br>Execute with conviction.</h1>
+      <p>Owfah is an autonomous market agent that scans liquidity, orderflow, and volatility to uncover profit opportunities across crypto and stocks — empowering you to act with confidence instead of chasing raw signals.</p>
       <div class="hero-actions">
-        <a href="/signup" class="btn btn-primary">Get Signals</a>
-        <a href="#how" class="btn btn-secondary">How it works</a>
+        <a href="/signup" class="btn btn-primary">Launch Market Agent</a>
+        <a href="#how" class="btn btn-secondary">How the agent works</a>
       </div>
     </section>
 
     <section class="section container">
-      <h2 class="section-title">Why Owfah feels different</h2>
-      <p class="section-sub">Everything designed to stay composed, clear, and useful.</p>
+      <h2 class="section-title">Why OWFAH is a Market Agent, not a signal bot</h2>
+      <p class="section-sub">Raw signal bots shout noise; OWFAH maps market structure, absorption, and opportunity zones so your edge compounds.</p>
       <div class="features-grid">
         <div class="feature-card glass">
           <div class="feature-icon">◎</div>
-          <h3>Clean Buy / Sell alerts</h3>
-          <p>Precise entries and exits delivered the moment they matter. No clutter, no spam.</p>
+          <h3>Opportunity discovery engine</h3>
+          <p>Evaluates footprint, CVD, volume profile (POC/VAH/VAL), and liquidity walls to surface structured setups rather than blind buy/sell spam.</p>
         </div>
         <div class="feature-card glass">
           <div class="feature-icon">◉</div>
-          <h3>Disciplined risk approach</h3>
-          <p>Every signal comes with context so you stay in control. Calm decisions over chaos.</p>
+          <h3>Risk-first execution & journaling</h3>
+          <p>Size positions accurately with our risk calculator, log every trade in your journal, and validate your mindset with community weekly wins.</p>
         </div>
         <div class="feature-card glass">
           <div class="feature-icon">◈</div>
-          <h3>Liquid delivery</h3>
-          <p>Signals flow straight to you. Instant, readable, and always easy to act on.</p>
+          <h3>Higher conviction & psychology</h3>
+          <p>Understanding why an opportunity forms builds genuine trader psychology — turning hesitation into disciplined, repeatable execution.</p>
         </div>
       </div>
     </section>
 
     <section class="section container" id="how">
-      <h2 class="section-title">How it works</h2>
-      <p class="section-sub">Three clear steps from setup to execution.</p>
+      <h2 class="section-title">How OWFAH works</h2>
+      <p class="section-sub">Three clear steps from opportunity discovery to disciplined review.</p>
       <div class="steps">
         <div class="step glass">
           <div class="step-num">1</div>
-          <div><h3>Create your account</h3><p>Head to Sign Up and get access in seconds.</p></div>
+          <div><h3>Verify eligibility & create account</h3><p>Confirm 18+ eligibility and regional availability during sign up to access the full agent suite.</p></div>
         </div>
         <div class="step glass">
           <div class="step-num">2</div>
-          <div><h3>Receive alerts</h3><p>Buy and Sell signals arrive cleanly as the market moves.</p></div>
+          <div><h3>Size risk & read market opportunities</h3><p>Use the position/risk calculator alongside OWFAH's confluence breakdown across crypto and stocks.</p></div>
         </div>
         <div class="step glass">
           <div class="step-num">3</div>
-          <div><h3>Trade with clarity</h3><p>Act on clear direction. Stay composed. Stay sharp.</p></div>
+          <div><h3>Journal trades & share weekly wins</h3><p>Track real execution in your trading journal and post weekly wins with fellow traders.</p></div>
         </div>
       </div>
     </section>
 
     <section class="section container" style="text-align: center; padding-bottom: 5rem;">
       <div class="glass" style="padding: 3rem 2rem; max-width: 560px; margin: 0 auto;">
-        <h2 class="section-title" style="margin-bottom: 0.75rem;">Ready for sharper signals?</h2>
-        <p style="color: var(--text-muted); margin-bottom: 1.75rem;">Sign up and start receiving clean market alerts.</p>
+        <h2 class="section-title" style="margin-bottom: 0.75rem;">Ready to trade with the OWFAH agent?</h2>
+        <p style="color: var(--text-muted); margin-bottom: 1.75rem;">Create your account and start mapping high-probability market opportunities.</p>
         <a href="/signup" class="btn btn-primary">Create account</a>
       </div>
     </section>
     """
-    return base("Owfah — Market Intelligence", "home", content)
+    return base("Owfah — Market Agent & Opportunity Intelligence", "home", content)
 
 # =========================
-# AUTH ROUTES (SHARPENED + GOOGLE / APPLE)
+# AUTH ROUTES (SHARPENED + GOOGLE / APPLE + 18+ & REGION POLICY)
 # =========================
 AUTH_JS = """
 document.addEventListener('DOMContentLoaded', () => {
@@ -3120,7 +3216,7 @@ def render_signup(error=None):
     content = f"""
     <section class="auth-hero container fade-in">
       <h1>Create your account</h1>
-      <p>Unlock the Owfah dashboard with watchlists, alerts, and settings.</p>
+      <p>Unlock the Owfah market agent, position calculator, journal, and weekly wins portal.</p>
     </section>
 
     <section class="container">
@@ -3157,6 +3253,30 @@ def render_signup(error=None):
             <label for="telegram">Telegram <span style="color: var(--text-muted); font-weight: 400;">(optional)</span></label>
             <input type="text" id="telegram" name="telegram" placeholder="@username or chat ID">
           </div>
+          <div class="input-group">
+            <label for="region">Region / Jurisdiction</label>
+            <select id="region" name="region" required>
+              <option value="">Select your region…</option>
+              <option value="United States">United States</option>
+              <option value="European Union / EEA">European Union / EEA</option>
+              <option value="United Kingdom">United Kingdom</option>
+              <option value="Canada">Canada</option>
+              <option value="Asia-Pacific">Asia-Pacific</option>
+              <option value="Latin America">Latin America</option>
+              <option value="Middle East / Africa">Middle East / Africa</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+          <div class="policy-box">
+            <label class="policy-check">
+              <input type="checkbox" id="age_confirmed" name="age_confirmed" value="1" required>
+              <span><b>18+ Age Policy:</b> I confirm that I am at least 18 years of age (or the age of legal majority in my jurisdiction).</span>
+            </label>
+            <label class="policy-check">
+              <input type="checkbox" id="region_allowed" name="region_allowed" value="1" required>
+              <span><b>Regional Eligibility Policy:</b> I confirm that using trading analysis, market intelligence, and financial/trading apps is permitted in my region under local laws.</span>
+            </label>
+          </div>
           <button type="submit" class="btn btn-primary btn-full">Create account</button>
         </form>
         <div class="auth-link">Already have an account? <a href="/login">Log in</a></div>
@@ -3170,7 +3290,7 @@ def render_login(error=None):
     content = f"""
     <section class="auth-hero container fade-in">
       <h1>Welcome back</h1>
-      <p>Sign in to your Owfah dashboard.</p>
+      <p>Sign in to your Owfah market agent workspace.</p>
     </section>
 
     <section class="container">
@@ -3303,6 +3423,9 @@ def signup():
         confirm = request.form.get("confirm") or ""
         name = (request.form.get("name") or "").strip()
         telegram = (request.form.get("telegram") or "").strip()
+        region = (request.form.get("region") or "").strip()
+        age_confirmed = request.form.get("age_confirmed") == "1"
+        region_allowed = request.form.get("region_allowed") == "1"
 
         if not email or "@" not in email:
             return render_signup("Please enter a valid email address.")
@@ -3310,6 +3433,12 @@ def signup():
             return render_signup("Password must be at least 8 characters.")
         if password != confirm:
             return render_signup("Passwords do not match.")
+        if not region:
+            return render_signup("Please select your region.")
+        if not age_confirmed:
+            return render_signup("You must confirm that you are 18 years or older to create an account.")
+        if not region_allowed:
+            return render_signup("You must confirm that using such trading apps is permitted in your region.")
 
         chat_id = telegram if telegram.lstrip("-").isdigit() else None
         with _db_lock:
@@ -3320,9 +3449,9 @@ def signup():
                 conn.close()
                 return render_signup("An account with this email already exists.")
             try:
-                c.execute("""INSERT INTO users (email, password, name, telegram, telegram_chat_id, created_at)
-                             VALUES (?, ?, ?, ?, ?, ?)""",
-                          (email, hash_password(password), name, telegram, chat_id, int(time.time())))
+                c.execute("""INSERT INTO users (email, password, name, telegram, telegram_chat_id, age_confirmed, region, region_allowed, created_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                          (email, hash_password(password), name, telegram, chat_id, 1, region, 1, int(time.time())))
                 user_id = c.lastrowid
                 c.execute("INSERT INTO user_settings (user_id) VALUES (?)", (user_id,))
                 conn.commit()
@@ -3365,7 +3494,7 @@ def logout():
     return redirect(url_for("home"))
 
 # =========================
-# SELECT DASHBOARD (STOCK vs CRYPTO + NEWS)
+# SELECT DASHBOARD (STOCK vs CRYPTO + NEWS + JOURNAL/CALC/WINS)
 # =========================
 SELECT_JS = r"""
 async function hApi(path, method='GET', body=null) {
@@ -3409,7 +3538,7 @@ def select_dashboard():
     content = f"""
     <section class="auth-hero container fade-in">
       <h1>Welcome, {name}</h1>
-      <p>Choose your market desk or browse market news.</p>
+      <p>Choose your OWFAH market agent desk, risk tools, journal, or weekly wins portal.</p>
     </section>
 
     <section class="container fade-in">
@@ -3417,8 +3546,8 @@ def select_dashboard():
         <a href="/stocks" class="mode-card glass">
           <div>
             <div class="feature-icon">📈</div>
-            <h2>Stock Dashboard</h2>
-            <p>Liquid equities, commodities, and major FX pairs with priority watchlists, multi-day bookmark confirmations, and daily/weekly/monthly timeframe profiling.</p>
+            <h2>Stock Opportunity Desk</h2>
+            <p>Liquid equities, commodities, and major FX pairs with priority watchlists, multi-day bookmark confirmations, and daily/weekly/monthly opportunity profiling.</p>
             <div class="mode-tags">
               <span class="mode-tag">US Stocks</span>
               <span class="mode-tag">Gold · Silver · Oil</span>
@@ -3426,26 +3555,38 @@ def select_dashboard():
               <span class="mode-tag">Bookmarks</span>
             </div>
           </div>
-          <span class="btn btn-primary" style="justify-content:center;">Enter Stock Dashboard →</span>
+          <span class="btn btn-primary" style="justify-content:center;">Enter Stock Desk →</span>
         </a>
 
         <a href="/dashboard" class="mode-card glass">
           <div>
             <div class="feature-icon">◎</div>
-            <h2>Crypto Dashboard</h2>
-            <p>Real-time market signals and multi-exchange alerts for your crypto desk.</p>
+            <h2>Crypto Opportunity Desk</h2>
+            <p>OWFAH market agent scanning orderflow, volume profile, and confluence across exchanges to surface high-probability setups.</p>
             <div class="mode-tags">
               <span class="mode-tag">Binance · Gate · MEXC</span>
-              <span class="mode-tag">OWFAH Confluence</span>
+              <span class="mode-tag">OWFAH Agent</span>
               <span class="mode-tag">BTC Wall Tracker</span>
               <span class="mode-tag">Multi-Timeframe</span>
             </div>
           </div>
-          <span class="btn btn-primary" style="justify-content:center;">Enter Crypto Dashboard →</span>
+          <span class="btn btn-primary" style="justify-content:center;">Enter Crypto Desk →</span>
         </a>
       </div>
 
       <div class="hub-grid">
+        <div class="hub-card glass">
+          <h3><span>Position Calculator & Journal</span></h3>
+          <p style="color:var(--text-muted); font-size:0.86rem; margin-bottom:1rem;">Calculate exact position size and risk per trade, then record setups and outcomes in your personal trading journal.</p>
+          <a href="/toolkit" class="btn btn-secondary" style="width:100%; justify-content:center;">Open Calculator & Journal →</a>
+        </div>
+
+        <div class="hub-card glass">
+          <h3><span>Weekly Wins Portal</span></h3>
+          <p style="color:var(--text-muted); font-size:0.86rem; margin-bottom:1rem;">Share your weekly wins, highlight how you spotted market opportunities, and build confidence with the community.</p>
+          <a href="/wins" class="btn btn-secondary" style="width:100%; justify-content:center;">Open Weekly Wins →</a>
+        </div>
+
         <div class="hub-card glass">
           <h3>
             <span>Market News</span>
@@ -3462,7 +3603,7 @@ def select_dashboard():
     return base("Select Market — Owfah", "select", content, SELECT_JS)
 
 # =========================
-# DASHBOARD
+# DASHBOARD (CRYPTO)
 # =========================
 DASH_JS = r"""
 const TF_LIST = ['5m','15m','30m','1hr','4h','1d','1w','1M'];
@@ -3548,7 +3689,7 @@ function renderWatchlist() {
     return `<div class="watch-item"><div><b>${esc(w.symbol)}</b><span class="tag">${esc(w.exchange)}</span>${meta}</div>
      <div style="display:flex; gap:0.35rem; align-items:center;">
        <select data-wt-tf="${esc(w.symbol)}" title="Item Timeframe" style="padding:0.22rem 0.4rem; font-size:0.74rem; border-radius:7px;">${tfOpts}</select>
-       <button data-sig="${esc(w.symbol)}" data-ex="${esc(w.exchange)}" title="View OWFAH" style="color:#c4b5fd;">&#128269;</button>
+       <button data-sig="${esc(w.symbol)}" data-ex="${esc(w.exchange)}" title="Inspect OWFAH Opportunity" style="color:#c4b5fd;">&#128269;</button>
        <button data-sym="${esc(w.symbol)}" title="Remove">&times;</button>
      </div></div>`;
   }).join('');
@@ -3590,8 +3731,11 @@ function renderSignalBox(box, sig, price, symbol, exchange) {
            : (exchange === 'mexc_fut') ? `https://www.tradingview.com/chart/?symbol=MEXC:${symbol.replace(/_/g,'')}.P`
            : (exchange === 'cmc') ? `https://www.tradingview.com/chart/?symbol=BINANCE:${symbol}USDT`
            : '#';
+  const oppLabel = sig.signal === 'LONG' ? 'BULLISH OPPORTUNITY (LONG)'
+                 : sig.signal === 'SHORT' ? 'BEARISH OPPORTUNITY (SHORT)'
+                 : 'NO EDGE / WAIT';
   box.innerHTML = `
-    <div class="sig-row"><span>Signal</span><span class="sig-signal ${esc(sig.signal||'NO-TRADE').replace(' ','-')}">${esc(sig.signal||'NO TRADE')}</span></div>
+    <div class="sig-row"><span>Agent Opportunity</span><span class="sig-signal ${esc(sig.signal||'NO-TRADE').replace(' ','-')}">${esc(oppLabel)}</span></div>
     <div class="sig-row"><span>Confluence</span><span><b>${sig.score||0}/5</b> ${sig.details ? '· ' + esc(sig.details) : ''}</span></div>
     <div class="sig-row"><span>Families</span><span style="text-align:right; font-size:0.8rem;">${famStr}</span></div>
     <div class="sig-row"><span>VWAP</span><span>${sig.vwap ? '$'+fmtPrice(sig.vwap) : 'N/A'}</span></div>
@@ -3602,7 +3746,10 @@ function renderSignalBox(box, sig, price, symbol, exchange) {
     <div class="sig-row"><span>Max / Min Δ</span><span>${sig.max_delta ? fmtNum(sig.max_delta)+' / '+fmtNum(sig.min_delta) : 'N/A'}</span></div>
     <div class="sig-row"><span>Walls (B / A)</span><span>${wallB} / ${wallA}</span></div>
     <div class="sig-row"><span>ATR(14)</span><span>${sig.atr ? '$'+fmtPrice(sig.atr) : 'N/A'}</span></div>
-    <div class="sig-row" style="padding-top:0.5rem;"><a href="${tv}" target="_blank" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">📊 Chart</a></div>
+    <div class="sig-row" style="padding-top:0.5rem; gap:0.45rem; justify-content:flex-start;">
+      <a href="${tv}" target="_blank" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">📊 Chart</a>
+      <a href="/toolkit?symbol=${encodeURIComponent(symbol)}&entry=${encodeURIComponent(price||0)}" class="btn btn-secondary" style="padding:0.3rem 0.8rem; font-size:0.78rem;">🧮 Size & Log</a>
+    </div>
   `;
 }
 
@@ -3610,7 +3757,7 @@ async function loadSignal(idx, exchange, symbol) {
   const box = document.getElementById('sig-' + idx);
   if (!box) return;
   if (box.classList.contains('show')) { box.classList.remove('show'); return; }
-  box.innerHTML = '<div class="loading-state"><span class="spinner"></span>Computing OWFAH…</div>';
+  box.innerHTML = '<div class="loading-state"><span class="spinner"></span>Scanning opportunity with OWFAH agent…</div>';
   box.classList.add('show');
   const r = await api('/api/signal?exchange=' + encodeURIComponent(exchange) + '&symbol=' + encodeURIComponent(symbol));
   if (r.error) { box.innerHTML = '<div class="empty-state">' + esc(r.error) + '</div>'; return; }
@@ -3623,7 +3770,7 @@ window.__openSignalFor = async function(w) {
   const el = document.getElementById('watchSignalBody');
   if (!modal || !el) return;
   modal.style.display = 'block';
-  el.innerHTML = `<div class="loading-state"><span class="spinner"></span>Computing OWFAH for ${esc(w.symbol)}…</div>`;
+  el.innerHTML = `<div class="loading-state"><span class="spinner"></span>Analyzing ${esc(w.symbol)} opportunity with OWFAH agent…</div>`;
   const r = await api('/api/signal?exchange=' + encodeURIComponent(w.exchange) + '&symbol=' + encodeURIComponent(w.symbol));
   if (r.error) {
     el.innerHTML = '<div class="empty-state">' + esc(r.error) + '</div>';
@@ -3665,7 +3812,7 @@ async function loadNotifications(silent) {
 
   if (!bellBody) return;
   if (!items.length) {
-    bellBody.innerHTML = '<div class="bell-empty"><span class="bell-icon-lg">&#128276;</span>No alerts yet.<br>The scanner logs validated OWFAH signals here automatically.</div>';
+    bellBody.innerHTML = '<div class="bell-empty"><span class="bell-icon-lg">&#128276;</span>No opportunities logged yet.<br>The OWFAH market agent logs high-confluence setups here automatically.</div>';
   } else {
     bellBody.innerHTML = items.map(a => {
       const unreadCls = a.read_at ? '' : 'unread';
@@ -3758,9 +3905,9 @@ def dashboard():
     content = f"""
     <section class="dash-hero container fade-in">
       <h1>Welcome back, {name}</h1>
-      <p>Your Owfah crypto control panel — watchlist, alerts, and bot settings.</p>
+      <p>OWFAH Market Agent — uncovering structured crypto opportunities across orderflow, liquidity walls, and value zones.</p>
       <div class="status-row">
-        <span class="status-pill"><span class="dot"></span>Owfah online</span>
+        <span class="status-pill"><span class="dot"></span>OWFAH agent active</span>
         <span class="status-pill muted"><span class="dot"></span>Timeframe: <b style="color:#c4b5fd; margin-left:4px;" id="tfStatus">{tf}</b></span>
         <span class="status-pill muted"><span class="dot"></span>Scanning every 60s</span>
       </div>
@@ -3806,14 +3953,14 @@ def dashboard():
 
       <div class="full-width-card glass" id="watchSignalModal" style="display:none;">
         <h3 style="font-family:'Plus Jakarta Sans', sans-serif; font-size:1.06rem; font-weight:600; color:#f8fafc; margin-bottom:1rem; display:flex; justify-content:space-between; align-items:center;">
-          <span><span class="label-icon" style="display:inline-flex; margin-right:0.5rem;">◎</span>Watchlist OWFAH Analysis</span>
+          <span><span class="label-icon" style="display:inline-flex; margin-right:0.5rem;">◎</span>OWFAH Agent Opportunity Breakdown</span>
           <button class="refresh-btn" onclick="document.getElementById('watchSignalModal').style.display='none'">✕ Close</button>
         </h3>
         <div id="watchSignalBody"></div>
       </div>
     </section>
     """
-    return base("Crypto Dashboard — Owfah", "dashboard", content, DASH_JS)
+    return base("Crypto Opportunity Desk — Owfah", "dashboard", content, DASH_JS)
 
 # =========================
 # STOCK DASHBOARD
@@ -3897,7 +4044,7 @@ async function loadStockWatchlist() {
 function renderStockBookmarks() {
   const el = document.getElementById('sBookmarksBody');
   if (!stockState.bookmarks.length) {
-    el.innerHTML = '<div class="empty-state">No bookmarks yet.<br>Consecutive multi-day moves trigger LONG / SHORT confirmations.</div>';
+    el.innerHTML = '<div class="empty-state">No bookmarks yet.<br>Consecutive multi-day moves highlight sustained LONG / SHORT opportunities.</div>';
     return;
   }
   el.innerHTML = stockState.bookmarks.map(b => {
@@ -3989,7 +4136,7 @@ async function loadFxPairs() {
   const w = r.weakest;
   const renderEntry = (entry, kind) => {
     const isLong = kind === 'strongest';
-    const title = isLong ? '📈 STRONGEST PAIR → LONG' : '📉 WEAKEST PAIR → SHORT';
+    const title = isLong ? '📈 STRONGEST PAIR → LONG OPPORTUNITY' : '📉 WEAKEST PAIR → SHORT OPPORTUNITY';
     if (!entry) {
       return `<div class="alert-card">
         <div class="alert-sym">${title}</div>
@@ -4019,7 +4166,7 @@ async function loadStockAlertsFeed() {
   const r = await sApi('/api/stocks/notifications');
   const items = r.alerts || [];
   if (!items.length) {
-    el.innerHTML = '<div class="empty-state">No stock, commodity, or FX alerts logged yet. Scanner runs every 60s.</div>';
+    el.innerHTML = '<div class="empty-state">No stock, commodity, or FX opportunities logged yet. Scanner runs every 60s.</div>';
     return;
   }
   el.innerHTML = items.slice(0, 15).map(a => {
@@ -4029,7 +4176,7 @@ async function loadStockAlertsFeed() {
         <div class="alert-sym">
           ${a.watched ? '⭐ ' : ''}${a.bookmarked ? '📌 ' : ''}${sEsc(a.symbol)}
           <span class="alert-ex">${sEsc(a.asset_type)}</span>
-          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'SPIKE' : 'DROP'}</span>
+          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'UPSIDE MOVE' : 'DOWNSIDE MOVE'}</span>
         </div>
         <div class="alert-change ${isSpike ? 'up' : 'down'}">${sFmtPrice(a.symbol, a.price)} (${sFmtPct(a.change_pct)})</div>
       </div>
@@ -4073,7 +4220,7 @@ async function loadStockNotifications(silent) {
 
   if (!sBellBody) return;
   if (!items.length) {
-    sBellBody.innerHTML = '<div class="bell-empty"><span class="bell-icon-lg">&#128276;</span>No stock/FX/commodity alerts yet.</div>';
+    sBellBody.innerHTML = '<div class="bell-empty"><span class="bell-icon-lg">&#128276;</span>No stock/FX/commodity opportunities yet.</div>';
   } else {
     sBellBody.innerHTML = items.map(a => {
       const unreadCls = a.read_at ? '' : 'unread';
@@ -4084,7 +4231,7 @@ async function loadStockNotifications(silent) {
           <div class="bell-time">${sTimeAgo(a.created_at)}</div>
         </div>
         <div class="bell-meta">
-          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'SPIKE' : 'DROP'}</span>
+          <span class="sig-signal ${isSpike ? 'LONG' : 'SHORT'}">${isSpike ? 'UPSIDE' : 'DOWNSIDE'}</span>
           · <b>${sFmtPrice(a.symbol, a.price)}</b> (${sFmtPct(a.change_pct)})
         </div>
       </div>`;
@@ -4181,10 +4328,10 @@ def stocks_dashboard():
     name = session.get("name", session.get("email", "trader"))
     content = f"""
     <section class="dash-hero container fade-in">
-      <h1>Stock Desk — {name}</h1>
-      <p>Equities, commodities, and Forex pairs with watchlists, bookmarks, and multi-timeframe tracking.</p>
+      <h1>Stock & Macro Opportunity Desk — {name}</h1>
+      <p>OWFAH market agent monitoring equities, commodities, and Forex pairs for directional opportunities and multi-timeframe momentum.</p>
       <div class="status-row">
-        <span class="status-pill"><span class="dot"></span>Stock scanner active</span>
+        <span class="status-pill"><span class="dot"></span>OWFAH stock agent active</span>
         <span class="status-pill muted"><span class="dot"></span>Scanning every 60s</span>
       </div>
     </section>
@@ -4210,7 +4357,7 @@ def stocks_dashboard():
         </div>
 
         <div class="dash-card glass">
-          <h3><span><span class="label-icon">⏱</span>Timeframe Trend Lookup</span></h3>
+          <h3><span><span class="label-icon">⏱</span>Timeframe Opportunity Lookup</span></h3>
           <div class="watch-form">
             <input type="text" id="trendSymbolInput" placeholder="AAPL, XAU, EUR/USD" />
             <button id="trendInspectBtn">Inspect</button>
@@ -4239,15 +4386,395 @@ def stocks_dashboard():
 
         <div class="dash-card glass">
           <h3>
-            <span><span class="label-icon">🚨</span>Recent Stock, Commodity & FX Alerts</span>
+            <span><span class="label-icon">🎯</span>Recent Stock, Commodity & FX Opportunities</span>
             <button class="refresh-btn" id="refreshStockAlertsBtn">&#8635; Refresh</button>
           </h3>
-          <div id="sAlertsFeedBody"><div class="empty-state">Loading recent alerts…</div></div>
+          <div id="sAlertsFeedBody"><div class="empty-state">Loading recent opportunities…</div></div>
         </div>
       </div>
     </section>
     """
-    return base("Stock Dashboard — Owfah", "stocks", content, STOCK_DASH_JS)
+    return base("Stock Opportunity Desk — Owfah", "stocks", content, STOCK_DASH_JS)
+
+# =========================
+# TRADING CALCULATOR & JOURNAL (/toolkit)
+# =========================
+TOOLKIT_JS = r"""
+async function tApi(path, method='GET', body=null) {
+  const opts = { method, headers: {'Content-Type': 'application/json'} };
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  return r.json();
+}
+function tEsc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function tTimeAgo(ts) {
+  const diff = Math.floor(Date.now()/1000) - ts;
+  if (diff < 60) return diff + 's ago';
+  if (diff < 3600) return Math.floor(diff/60) + 'm ago';
+  if (diff < 86400) return Math.floor(diff/3600) + 'h ago';
+  return Math.floor(diff/86400) + 'd ago';
+}
+
+function recalcPosition() {
+  const balance = parseFloat(document.getElementById('calcBalance').value) || 0;
+  const riskPct = parseFloat(document.getElementById('calcRiskPct').value) || 0;
+  const entry = parseFloat(document.getElementById('calcEntry').value) || 0;
+  const stop = parseFloat(document.getElementById('calcStop').value) || 0;
+  const target = parseFloat(document.getElementById('calcTarget').value) || 0;
+
+  const riskAmt = balance * (riskPct / 100.0);
+  const stopDist = Math.abs(entry - stop);
+  const units = (entry > 0 && stopDist > 0) ? (riskAmt / stopDist) : 0;
+  const posValue = units * entry;
+  const rewardDist = target > 0 ? Math.abs(target - entry) : 0;
+  const rr = (stopDist > 0 && rewardDist > 0) ? (rewardDist / stopDist) : 0;
+  const estProfit = units * rewardDist;
+
+  document.getElementById('outRiskAmt').textContent = '$' + riskAmt.toFixed(2);
+  document.getElementById('outUnits').textContent = units > 0 ? units.toFixed(4) : '0.0000';
+  document.getElementById('outPosVal').textContent = '$' + posValue.toFixed(2);
+  document.getElementById('outRR').textContent = rr > 0 ? '1 : ' + rr.toFixed(2) : '—';
+  document.getElementById('outEstProfit').textContent = estProfit > 0 ? '+$' + estProfit.toFixed(2) : '—';
+}
+
+function applyCalcToJournal() {
+  const entry = document.getElementById('calcEntry').value;
+  const unitsText = document.getElementById('outUnits').textContent;
+  if (entry) document.getElementById('jEntry').value = entry;
+  if (parseFloat(unitsText) > 0) document.getElementById('jSize').value = unitsText;
+  document.getElementById('jEntry').focus();
+}
+
+async function loadJournal() {
+  const el = document.getElementById('journalList');
+  const sumEl = document.getElementById('journalSummary');
+  const r = await tApi('/api/journal');
+  const entries = r.entries || [];
+  const totalPnl = Number(r.total_pnl || 0);
+  const winCount = Number(r.wins || 0);
+  const totalCount = entries.length;
+  const winRate = totalCount > 0 ? ((winCount / totalCount) * 100).toFixed(1) : '0.0';
+
+  sumEl.innerHTML = `
+    <div class="calc-out-box" style="margin-bottom:1rem;">
+      <div><div class="calc-stat-label">Logged Trades</div><div class="calc-stat-val">${totalCount}</div></div>
+      <div><div class="calc-stat-label">Win Rate</div><div class="calc-stat-val">${winRate}%</div></div>
+      <div><div class="calc-stat-label">Net P&amp;L</div><div class="calc-stat-val" style="color:${totalPnl>=0?'#4ade80':'#f87171'};">${totalPnl>=0?'+':''}$${totalPnl.toFixed(2)}</div></div>
+    </div>
+  `;
+
+  if (!entries.length) {
+    el.innerHTML = '<div class="empty-state">No journal trades yet. Log your first opportunity execution above.</div>';
+    return;
+  }
+
+  el.innerHTML = entries.map(e => {
+    const pnl = Number(e.pnl_amount || 0);
+    const up = pnl >= 0;
+    return `<div class="alert-card">
+      <div class="alert-head">
+        <div class="alert-sym">
+          ${tEsc(e.symbol)}
+          <span class="alert-ex">${tEsc(e.market)}</span>
+          <span class="sig-signal ${e.side === 'SHORT' ? 'SHORT' : 'LONG'}">${tEsc(e.side)}</span>
+        </div>
+        <div class="alert-change ${up ? 'up' : 'down'}">${up ? '+' : ''}$${pnl.toFixed(2)} (${Number(e.pnl_pct||0) >= 0 ? '+' : ''}${Number(e.pnl_pct||0).toFixed(2)}%)</div>
+      </div>
+      <div class="alert-meta">
+        <span>Entry: <b>${Number(e.entry_price||0)}</b></span>
+        <span>Exit: <b>${Number(e.exit_price||0)}</b></span>
+        <span>Size: <b>${Number(e.position_size||0)}</b></span>
+        <span>${tTimeAgo(e.created_at)}</span>
+      </div>
+      ${e.setup_notes ? `<div style="font-size:0.83rem; color:var(--text-soft); margin-bottom:0.5rem;">${tEsc(e.setup_notes)}</div>` : ''}
+      <div class="alert-actions">
+        <button class="btn btn-secondary" data-del-j="${e.id}">Delete</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  el.querySelectorAll('button[data-del-j]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      await tApi('/api/journal', 'DELETE', { id: parseInt(btn.dataset.delJ) });
+      await loadJournal();
+    });
+  });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('symbol')) {
+    document.getElementById('jSymbol').value = params.get('symbol').toUpperCase();
+  }
+  if (params.get('entry') && parseFloat(params.get('entry')) > 0) {
+    document.getElementById('calcEntry').value = params.get('entry');
+    document.getElementById('jEntry').value = params.get('entry');
+  }
+
+  ['calcBalance','calcRiskPct','calcEntry','calcStop','calcTarget'].forEach(id => {
+    document.getElementById(id).addEventListener('input', recalcPosition);
+  });
+  recalcPosition();
+  loadJournal();
+
+  document.getElementById('saveJournalBtn').addEventListener('click', async () => {
+    const sym = document.getElementById('jSymbol').value.trim().toUpperCase();
+    const market = document.getElementById('jMarket').value;
+    const side = document.getElementById('jSide').value;
+    const entry = parseFloat(document.getElementById('jEntry').value) || 0;
+    const exit = parseFloat(document.getElementById('jExit').value) || 0;
+    const size = parseFloat(document.getElementById('jSize').value) || 0;
+    const notes = document.getElementById('jNotes').value.trim();
+    if (!sym || entry <= 0) return;
+    await tApi('/api/journal', 'POST', {
+      symbol: sym, market, side, entry_price: entry, exit_price: exit, position_size: size, setup_notes: notes
+    });
+    document.getElementById('jExit').value = '';
+    document.getElementById('jNotes').value = '';
+    await loadJournal();
+  });
+});
+"""
+
+@app.route("/toolkit")
+@login_required
+def toolkit_page():
+    name = session.get("name", session.get("email", "trader"))
+    content = f"""
+    <section class="dash-hero container fade-in">
+      <h1>Position Calculator &amp; Trading Journal — {name}</h1>
+      <p>Size risk with precision before entering an OWFAH opportunity, then log and review every trade.</p>
+    </section>
+
+    <section class="container fade-in">
+      <div class="dash-grid">
+        <div class="dash-card glass">
+          <h3><span><span class="label-icon">🧮</span>Position Size &amp; Risk Calculator</span></h3>
+          <div class="calc-grid">
+            <div class="input-group">
+              <label for="calcBalance">Account Balance ($)</label>
+              <input type="number" id="calcBalance" value="10000" step="any" min="0">
+            </div>
+            <div class="input-group">
+              <label for="calcRiskPct">Risk per Trade (%)</label>
+              <input type="number" id="calcRiskPct" value="1.5" step="any" min="0">
+            </div>
+            <div class="input-group">
+              <label for="calcEntry">Entry Price</label>
+              <input type="number" id="calcEntry" value="100" step="any" min="0">
+            </div>
+            <div class="input-group">
+              <label for="calcStop">Stop Loss Price</label>
+              <input type="number" id="calcStop" value="97.5" step="any" min="0">
+            </div>
+            <div class="input-group">
+              <label for="calcTarget">Take Profit (Optional)</label>
+              <input type="number" id="calcTarget" value="106" step="any" min="0">
+            </div>
+          </div>
+
+          <div class="calc-out-box">
+            <div><div class="calc-stat-label">Dollar Risk</div><div class="calc-stat-val" id="outRiskAmt">$150.00</div></div>
+            <div><div class="calc-stat-label">Position Size (Units)</div><div class="calc-stat-val" id="outUnits">60.0000</div></div>
+            <div><div class="calc-stat-label">Position Notional</div><div class="calc-stat-val" id="outPosVal">$6000.00</div></div>
+            <div><div class="calc-stat-label">Risk : Reward</div><div class="calc-stat-val" id="outRR">1 : 2.40</div></div>
+            <div><div class="calc-stat-label">Target Upside</div><div class="calc-stat-val" id="outEstProfit">+$360.00</div></div>
+          </div>
+
+          <div style="margin-top:0.9rem;">
+            <button type="button" class="btn btn-secondary" style="padding:0.45rem 1rem; font-size:0.82rem;" onclick="applyCalcToJournal()">↓ Send Entry &amp; Size to Journal</button>
+          </div>
+        </div>
+
+        <div class="dash-card glass">
+          <h3><span><span class="label-icon">📓</span>Log Trade in Journal</span></h3>
+          <div class="calc-grid">
+            <div class="input-group">
+              <label for="jSymbol">Symbol / Pair</label>
+              <input type="text" id="jSymbol" placeholder="BTCUSDT or AAPL">
+            </div>
+            <div class="input-group">
+              <label for="jMarket">Market</label>
+              <select id="jMarket">
+                <option value="crypto">Crypto</option>
+                <option value="stock">Stock</option>
+                <option value="forex">Forex</option>
+                <option value="commodity">Commodity</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label for="jSide">Direction</label>
+              <select id="jSide">
+                <option value="LONG">LONG</option>
+                <option value="SHORT">SHORT</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label for="jEntry">Entry Price</label>
+              <input type="number" id="jEntry" placeholder="0.00" step="any">
+            </div>
+            <div class="input-group">
+              <label for="jExit">Exit Price</label>
+              <input type="number" id="jExit" placeholder="0.00" step="any">
+            </div>
+            <div class="input-group">
+              <label for="jSize">Position Size (Units)</label>
+              <input type="number" id="jSize" placeholder="0.00" step="any">
+            </div>
+          </div>
+          <div class="input-group" style="margin-bottom:0.85rem;">
+            <label for="jNotes">Opportunity &amp; Execution Notes</label>
+            <textarea id="jNotes" rows="2" placeholder="Why did OWFAH highlight this opportunity? How was your risk and mindset?"></textarea>
+          </div>
+          <button type="button" id="saveJournalBtn" class="btn btn-primary btn-full">+ Save Journal Entry</button>
+        </div>
+      </div>
+
+      <div class="full-width-card glass">
+        <h3 style="font-family:'Plus Jakarta Sans', sans-serif; font-size:1.06rem; font-weight:600; color:#f8fafc; margin-bottom:1rem;">
+          <span><span class="label-icon" style="display:inline-flex; margin-right:0.5rem;">📊</span>Your Trading Journal</span>
+        </h3>
+        <div id="journalSummary"></div>
+        <div id="journalList"><div class="empty-state">Loading journal…</div></div>
+      </div>
+    </section>
+    """
+    return base("Calculator & Journal — Owfah", "toolkit", content, TOOLKIT_JS)
+
+# =========================
+# WEEKLY WINS PORTAL (/wins)
+# =========================
+WINS_JS = r"""
+async function wApi(path, method='GET', body=null) {
+  const opts = { method, headers: {'Content-Type': 'application/json'} };
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  return r.json();
+}
+function wEsc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function wTimeAgo(ts) {
+  const diff = Math.floor(Date.now()/1000) - ts;
+  if (diff < 60) return diff + 's ago';
+  if (diff < 3600) return Math.floor(diff/60) + 'm ago';
+  if (diff < 86400) return Math.floor(diff/3600) + 'h ago';
+  return Math.floor(diff/86400) + 'd ago';
+}
+
+async function loadWins() {
+  const week = document.getElementById('winWeekFilter').value;
+  const el = document.getElementById('winsFeed');
+  const r = await wApi('/api/wins' + (week ? '?week=' + encodeURIComponent(week) : ''));
+  const wins = r.wins || [];
+  if (!wins.length) {
+    el.innerHTML = '<div class="empty-state">No weekly wins posted for this filter yet. Be the first to share an opportunity win!</div>';
+    return;
+  }
+  el.innerHTML = wins.map(w => {
+    const pct = Number(w.gain_pct || 0);
+    const up = pct >= 0;
+    return `<div class="alert-card">
+      <div class="alert-head">
+        <div class="alert-sym">
+          🏆 ${wEsc(w.author_name)} · ${wEsc(w.symbol)}
+          <span class="alert-ex">${wEsc(w.market)}</span>
+          <span class="sig-signal LONG">${wEsc(w.week_key)}</span>
+        </div>
+        <div class="alert-change ${up ? 'up' : 'down'}">${up ? '+' : ''}${pct.toFixed(2)}%</div>
+      </div>
+      <div class="alert-meta">
+        <span>Opportunity Tag: <b>${wEsc(w.outcome_label || 'Opportunity Captured')}</b></span>
+        <span>${wTimeAgo(w.created_at)}</span>
+      </div>
+      <div style="font-size:0.88rem; color:var(--text-soft);">${wEsc(w.story)}</div>
+    </div>`;
+  }).join('');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  loadWins();
+  document.getElementById('winWeekFilter').addEventListener('change', loadWins);
+  document.getElementById('postWinBtn').addEventListener('click', async () => {
+    const sym = document.getElementById('winSymbol').value.trim().toUpperCase();
+    const market = document.getElementById('winMarket').value;
+    const gainPct = parseFloat(document.getElementById('winGainPct').value) || 0;
+    const label = document.getElementById('winLabel').value;
+    const story = document.getElementById('winStory').value.trim();
+    if (!sym || !story) return;
+    await wApi('/api/wins', 'POST', {
+      symbol: sym, market, gain_pct: gainPct, outcome_label: label, story
+    });
+    document.getElementById('winSymbol').value = '';
+    document.getElementById('winGainPct').value = '';
+    document.getElementById('winStory').value = '';
+    await loadWins();
+  });
+});
+"""
+
+@app.route("/wins")
+@login_required
+def weekly_wins_page():
+    name = session.get("name", session.get("email", "trader"))
+    _, current_week, _ = get_period_keys()
+    content = f"""
+    <section class="dash-hero container fade-in">
+      <h1>Weekly Wins Portal — {name}</h1>
+      <p>Celebrate disciplined execution, share how OWFAH opportunities played out, and reinforce healthy trader psychology.</p>
+    </section>
+
+    <section class="container fade-in">
+      <div class="dash-grid">
+        <div class="dash-card glass">
+          <h3><span><span class="label-icon">🏆</span>Post Your Weekly Win</span></h3>
+          <div class="calc-grid">
+            <div class="input-group">
+              <label for="winSymbol">Symbol / Pair</label>
+              <input type="text" id="winSymbol" placeholder="BTCUSDT, NVDA, EUR/USD">
+            </div>
+            <div class="input-group">
+              <label for="winMarket">Market</label>
+              <select id="winMarket">
+                <option value="crypto">Crypto</option>
+                <option value="stock">Stock</option>
+                <option value="forex">Forex</option>
+                <option value="commodity">Commodity</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label for="winGainPct">Return / Gain (%)</label>
+              <input type="number" id="winGainPct" placeholder="4.5" step="any">
+            </div>
+            <div class="input-group">
+              <label for="winLabel">Opportunity Type</label>
+              <select id="winLabel">
+                <option value="Opportunity Captured">Opportunity Captured</option>
+                <option value="Wall / Absorption Play">Wall / Absorption Play</option>
+                <option value="Multi-Day Momentum">Multi-Day Momentum</option>
+                <option value="Disciplined Risk Control">Disciplined Risk Control</option>
+              </select>
+            </div>
+          </div>
+          <div class="input-group" style="margin-bottom:0.85rem;">
+            <label for="winStory">What opportunity did you spot and how did your mindset hold up?</label>
+            <textarea id="winStory" rows="3" placeholder="Share the context, risk sizing, and how treating OWFAH as an opportunity agent helped your execution..."></textarea>
+          </div>
+          <button type="button" id="postWinBtn" class="btn btn-primary btn-full">Publish Weekly Win</button>
+        </div>
+
+        <div class="dash-card glass">
+          <h3>
+            <span><span class="label-icon">🌟</span>Community Weekly Wins</span>
+            <select id="winWeekFilter" style="padding:0.28rem 0.6rem; border-radius:8px; background:rgba(7,8,14,0.7); border:1px solid rgba(255,255,255,0.12); color:var(--text); font-size:0.78rem;">
+              <option value="">All Weeks</option>
+              <option value="{current_week}" selected>This Week ({current_week})</option>
+            </select>
+          </h3>
+          <div id="winsFeed"><div class="empty-state">Loading weekly wins…</div></div>
+        </div>
+      </div>
+    </section>
+    """
+    return base("Weekly Wins Portal — Owfah", "wins", content, WINS_JS)
 
 # =========================
 # API ROUTES
@@ -4257,7 +4784,127 @@ def stocks_dashboard():
 def api_news():
     cat = (request.args.get("category") or "general").strip().lower()
     sym = (request.args.get("symbol") or "").strip().upper() or None
+    if cat not in ("general", "crypto"):
+        cat = "general"
     return jsonify({"articles": fetch_market_news(category=cat, symbol=sym)})
+
+@app.route("/api/journal", methods=["GET", "POST", "DELETE"])
+@login_required
+def api_journal():
+    uid = session["user_id"]
+    if request.method == "GET":
+        with _db_lock:
+            conn = get_db()
+            c = conn.cursor()
+            c.execute("""SELECT id, symbol, market, side, entry_price, exit_price, position_size,
+                                pnl_amount, pnl_pct, setup_notes, created_at
+                         FROM trading_journal WHERE user_id=? ORDER BY created_at DESC LIMIT 100""", (uid,))
+            rows = c.fetchall()
+            conn.close()
+        entries = []
+        total_pnl = 0.0
+        wins = 0
+        for r in rows:
+            pnl = float(r[7] or 0)
+            total_pnl += pnl
+            if pnl > 0:
+                wins += 1
+            entries.append({
+                "id": r[0], "symbol": r[1], "market": r[2], "side": r[3],
+                "entry_price": r[4], "exit_price": r[5], "position_size": r[6],
+                "pnl_amount": pnl, "pnl_pct": float(r[8] or 0),
+                "setup_notes": r[9] or "", "created_at": r[10]
+            })
+        return jsonify({"entries": entries, "total_pnl": total_pnl, "wins": wins})
+
+    if request.method == "POST":
+        data = request.get_json(force=True) or {}
+        sym = (data.get("symbol") or "").strip().upper()
+        market = (data.get("market") or "crypto").strip().lower()
+        side = "SHORT" if (data.get("side") or "").strip().upper() == "SHORT" else "LONG"
+        entry = float(data.get("entry_price") or 0)
+        exit_p = float(data.get("exit_price") or 0)
+        size = float(data.get("position_size") or 0)
+        notes = (data.get("setup_notes") or "").strip()
+        if not sym or entry <= 0:
+            return jsonify({"error": "Symbol and positive entry price are required"}), 400
+
+        if exit_p > 0:
+            diff = (exit_p - entry) if side == "LONG" else (entry - exit_p)
+            pnl_pct = (diff / entry) * 100.0
+            pnl_amount = diff * size if size > 0 else diff
+        else:
+            pnl_pct = 0.0
+            pnl_amount = 0.0
+
+        with _db_lock:
+            conn = get_db()
+            c = conn.cursor()
+            c.execute("""INSERT INTO trading_journal
+                (user_id, symbol, market, side, entry_price, exit_price, position_size, pnl_amount, pnl_pct, setup_notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (uid, sym, market, side, entry, exit_p, size, pnl_amount, pnl_pct, notes, int(time.time())))
+            new_id = c.lastrowid
+            conn.commit()
+            conn.close()
+        return jsonify({"ok": True, "id": new_id, "pnl_amount": pnl_amount, "pnl_pct": pnl_pct})
+
+    data = request.get_json(force=True) or {}
+    entry_id = data.get("id")
+    with _db_lock:
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("DELETE FROM trading_journal WHERE id=? AND user_id=?", (entry_id, uid))
+        conn.commit()
+        conn.close()
+    return jsonify({"ok": True})
+
+@app.route("/api/wins", methods=["GET", "POST"])
+@login_required
+def api_wins():
+    uid = session["user_id"]
+    _, current_week, _ = get_period_keys()
+    if request.method == "GET":
+        week_filter = (request.args.get("week") or "").strip()
+        with _db_lock:
+            conn = get_db()
+            c = conn.cursor()
+            if week_filter:
+                c.execute("""SELECT id, author_name, symbol, market, outcome_label, gain_pct, week_key, story, created_at
+                             FROM weekly_wins WHERE week_key=? ORDER BY created_at DESC LIMIT 50""", (week_filter,))
+            else:
+                c.execute("""SELECT id, author_name, symbol, market, outcome_label, gain_pct, week_key, story, created_at
+                             FROM weekly_wins ORDER BY created_at DESC LIMIT 50""")
+            rows = c.fetchall()
+            conn.close()
+        wins = [{
+            "id": r[0], "author_name": r[1], "symbol": r[2], "market": r[3],
+            "outcome_label": r[4], "gain_pct": float(r[5] or 0),
+            "week_key": r[6], "story": r[7], "created_at": r[8]
+        } for r in rows]
+        return jsonify({"wins": wins, "current_week": current_week})
+
+    data = request.get_json(force=True) or {}
+    sym = (data.get("symbol") or "").strip().upper()
+    market = (data.get("market") or "crypto").strip().lower()
+    gain_pct = float(data.get("gain_pct") or 0)
+    outcome_label = (data.get("outcome_label") or "Opportunity Captured").strip()
+    story = (data.get("story") or "").strip()
+    if not sym or not story:
+        return jsonify({"error": "Symbol and story are required"}), 400
+
+    author = session.get("name") or (session.get("email") or "Trader").split("@")[0]
+    with _db_lock:
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("""INSERT INTO weekly_wins
+            (user_id, author_name, symbol, market, outcome_label, gain_pct, week_key, story, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (uid, author, sym, market, outcome_label, gain_pct, current_week, story, int(time.time())))
+        new_id = c.lastrowid
+        conn.commit()
+        conn.close()
+    return jsonify({"ok": True, "id": new_id, "week_key": current_week})
 
 @app.route("/api/settings")
 @login_required
@@ -4268,16 +4915,21 @@ def api_settings():
 @app.route("/api/settings/timeframe", methods=["POST"])
 @login_required
 def api_set_timeframe():
-    data = request.get_json(silent=True) or {}
-    tf = data.get("timeframe", "")
+    data = request.get_json(force=True) or {}
+    tf = data.get("timeframe")
     if tf not in ALLOWED_TIMEFRAMES:
         return jsonify({"error": "Invalid timeframe"}), 400
     uid = session["user_id"]
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        c.execute("INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING", (uid,))
-        c.execute("UPDATE user_settings SET timeframe=? WHERE user_id=?", (tf, uid))
+        c.execute("SELECT timeframe, exchanges FROM user_settings WHERE user_id=?", (uid,))
+        row = c.fetchone()
+        if not row:
+            c.execute("INSERT INTO user_settings (user_id, timeframe, exchanges) VALUES (?, ?, ?)",
+                      (uid, tf, ",".join(ALL_EXCHANGES)))
+        else:
+            c.execute("UPDATE user_settings SET timeframe=? WHERE user_id=?", (tf, uid))
         conn.commit()
         conn.close()
     return jsonify({"ok": True, "timeframe": tf})
@@ -4285,14 +4937,19 @@ def api_set_timeframe():
 @app.route("/api/settings/exchanges", methods=["POST"])
 @login_required
 def api_set_exchanges():
-    data = request.get_json(silent=True) or {}
-    exs = [e for e in (data.get("exchanges") or []) if e in ALL_EXCHANGES]
+    data = request.get_json(force=True) or {}
+    exs = [x for x in (data.get("exchanges") or []) if x in ALL_EXCHANGES]
     uid = session["user_id"]
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        c.execute("INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING", (uid,))
-        c.execute("UPDATE user_settings SET exchanges=? WHERE user_id=?", (",".join(exs), uid))
+        c.execute("SELECT timeframe, exchanges FROM user_settings WHERE user_id=?", (uid,))
+        row = c.fetchone()
+        if not row:
+            c.execute("INSERT INTO user_settings (user_id, timeframe, exchanges) VALUES (?, ?, ?)",
+                      (uid, DEFAULT_TIMEFRAME, ",".join(exs)))
+        else:
+            c.execute("UPDATE user_settings SET exchanges=? WHERE user_id=?", (",".join(exs), uid))
         conn.commit()
         conn.close()
     return jsonify({"ok": True, "exchanges": exs})
@@ -4301,6 +4958,7 @@ def api_set_exchanges():
 @login_required
 def api_watchlist():
     uid = session["user_id"]
+    default_tf, _ = get_user_settings(uid)
     if request.method == "GET":
         with _db_lock:
             conn = get_db()
@@ -4308,69 +4966,61 @@ def api_watchlist():
             c.execute("SELECT symbol, exchange, timeframe FROM user_watchlist WHERE user_id=? ORDER BY added_at DESC", (uid,))
             rows = c.fetchall()
             conn.close()
-        user_tf, _ = get_user_settings(uid)
-        items = []
+        out = []
         for sym, ex, item_tf in rows:
-            eff_tf = item_tf if item_tf in ALLOWED_TIMEFRAMES else user_tf
-            info = {"symbol": sym, "exchange": ex, "timeframe": eff_tf, "price": 0, "change": 0, "volume": 0, "poc": 0}
+            eff_tf = item_tf if item_tf in ALLOWED_TIMEFRAMES else default_tf
+            entry = {"symbol": sym, "exchange": ex, "timeframe": item_tf, "effective_timeframe": eff_tf, "price": 0, "change": 0, "volume": 0, "poc": 0}
             try:
                 if ex == "binance_fut":
                     r = safe_get(BINANCE_FUTURES_TICKERS)
                     if r is not None and r.status_code == 200:
                         for t in r.json():
                             if t.get("symbol") == sym:
-                                info["price"] = float(t.get("lastPrice", 0))
-                                info["change"] = float(t.get("priceChangePercent", 0))
-                                info["volume"] = float(t.get("quoteVolume", 0))
+                                entry["price"] = float(t.get("lastPrice", 0))
+                                entry["change"] = float(t.get("priceChangePercent", 0))
+                                entry["volume"] = float(t.get("quoteVolume", 0))
                                 break
-                    k = fetch_binance_klines(sym, TIMEFRAME_MAP[eff_tf]["binance"], 100)
-                    if k and len(k["closes"]) >= 20:
-                        poc, _, _ = calculate_poc_va(k["highs"], k["lows"], k["closes"], k["volumes"])
-                        info["poc"] = poc or 0
                 elif ex == "gateio_fut":
                     r = safe_get(GATEIO_FUTURES_TICKERS)
                     if r is not None and r.status_code == 200:
                         for t in r.json():
                             if t.get("contract") == sym:
-                                info["price"] = float(t.get("last", 0))
-                                info["change"] = float(t.get("change_percentage", 0))
-                                info["volume"] = float(t.get("volume_24h_quote", 0))
+                                entry["price"] = float(t.get("last", 0))
+                                entry["change"] = float(t.get("change_percentage", 0))
+                                entry["volume"] = float(t.get("volume_24h_quote", 0))
                                 break
-                    k = fetch_gateio_klines(sym, TIMEFRAME_MAP[eff_tf]["gateio"], 100)
-                    if k and len(k["closes"]) >= 20:
-                        poc, _, _ = calculate_poc_va(k["highs"], k["lows"], k["closes"], k["volumes"])
-                        info["poc"] = poc or 0
                 elif ex == "mexc_fut":
                     r = safe_get(MEXC_FUTURES_TICKERS)
                     if r is not None and r.status_code == 200:
                         for t in (r.json().get("data") or []):
                             if t.get("symbol") == sym:
-                                info["price"] = float(t.get("lastPrice", 0))
-                                info["change"] = float(t.get("riseFallRate", 0)) * 100
-                                info["volume"] = float(t.get("amount24", 0))
+                                entry["price"] = float(t.get("lastPrice", 0))
+                                entry["change"] = float(t.get("riseFallRate", 0)) * 100
+                                entry["volume"] = float(t.get("amount24", 0))
                                 break
-                    k = fetch_mexc_klines(sym, TIMEFRAME_MAP[eff_tf]["mexc"], 100)
-                    if k and len(k["closes"]) >= 20:
-                        poc, _, _ = calculate_poc_va(k["highs"], k["lows"], k["closes"], k["volumes"])
-                        info["poc"] = poc or 0
                 elif ex == "cmc":
                     for coin in fetch_cmc_listings(100):
                         if (coin.get("symbol") or "").upper() == sym:
                             q = (coin.get("quote") or {}).get("USD") or {}
-                            info["price"] = float(q.get("price") or 0)
-                            info["change"] = float(q.get("percent_change_24h") or 0)
-                            info["volume"] = float(q.get("volume_24h") or 0)
+                            entry["price"] = float(q.get("price") or 0)
+                            entry["change"] = float(q.get("percent_change_24h") or 0)
+                            entry["volume"] = float(q.get("volume_24h") or 0)
                             break
-                    k = fetch_binance_klines(f"{sym}USDT", TIMEFRAME_MAP[eff_tf]["binance"], 100)
-                    if k and len(k["closes"]) >= 20:
+                if entry["price"] > 0 and ex in ("binance_fut", "gateio_fut", "mexc_fut", "cmc"):
+                    pair = f"{sym}USDT" if ex == "cmc" else sym
+                    k = (fetch_gateio_klines(pair, TIMEFRAME_MAP[eff_tf]["gateio"], 60) if ex == "gateio_fut"
+                         else fetch_mexc_klines(pair, TIMEFRAME_MAP[eff_tf]["mexc"], 60) if ex == "mexc_fut"
+                         else fetch_binance_klines(pair, TIMEFRAME_MAP[eff_tf]["binance"], 60))
+                    if k and k["closes"]:
                         poc, _, _ = calculate_poc_va(k["highs"], k["lows"], k["closes"], k["volumes"])
-                        info["poc"] = poc or 0
+                        if poc:
+                            entry["poc"] = poc
             except Exception:
                 pass
-            items.append(info)
-        return jsonify({"watchlist": items})
+            out.append(entry)
+        return jsonify({"watchlist": out})
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(force=True) or {}
     sym = (data.get("symbol") or "").strip().upper()
     ex = data.get("exchange") or "binance_fut"
     item_tf = data.get("timeframe")
@@ -4378,32 +5028,33 @@ def api_watchlist():
         item_tf = None
     if not sym:
         return jsonify({"error": "Symbol required"}), 400
+    if request.method == "POST":
+        with _db_lock:
+            conn = get_db()
+            c = conn.cursor()
+            c.execute("INSERT INTO user_watchlist (user_id, symbol, exchange, added_at, timeframe) VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, symbol) DO UPDATE SET exchange=EXCLUDED.exchange, timeframe=EXCLUDED.timeframe",
+                      (uid, sym, ex, int(time.time()), item_tf))
+            conn.commit()
+            conn.close()
+        return jsonify({"ok": True})
+
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        if request.method == "POST":
-            c.execute("""INSERT INTO user_watchlist (user_id, symbol, exchange, added_at, timeframe)
-                         VALUES (?, ?, ?, ?, ?)
-                         ON CONFLICT (user_id, symbol) DO UPDATE SET
-                             exchange = EXCLUDED.exchange,
-                             added_at = EXCLUDED.added_at,
-                             timeframe = EXCLUDED.timeframe""",
-                      (uid, sym, ex, int(time.time()), item_tf))
-        else:
-            c.execute("DELETE FROM user_watchlist WHERE user_id=? AND symbol=?", (uid, sym))
+        c.execute("DELETE FROM user_watchlist WHERE user_id=? AND symbol=?", (uid, sym))
         conn.commit()
         conn.close()
     return jsonify({"ok": True})
 
 @app.route("/api/watchlist/timeframe", methods=["POST"])
 @login_required
-def api_watchlist_timeframe():
-    data = request.get_json(silent=True) or {}
+def api_watchlist_tf():
+    uid = session["user_id"]
+    data = request.get_json(force=True) or {}
     sym = (data.get("symbol") or "").strip().upper()
     tf = data.get("timeframe")
     if not sym or tf not in ALLOWED_TIMEFRAMES:
         return jsonify({"error": "Invalid symbol or timeframe"}), 400
-    uid = session["user_id"]
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
@@ -4415,321 +5066,113 @@ def api_watchlist_timeframe():
 @app.route("/api/signal")
 @login_required
 def api_signal():
-    ex = request.args.get("exchange", "binance_fut")
+    ex = request.args.get("exchange") or "binance_fut"
     sym = (request.args.get("symbol") or "").strip().upper()
-    if not sym:
-        return jsonify({"error": "Symbol required"}), 400
-    user_tf, _ = get_user_settings(session["user_id"])
+    tf, _ = get_user_settings(session["user_id"])
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
         c.execute("SELECT timeframe FROM user_watchlist WHERE user_id=? AND symbol=?", (session["user_id"], sym))
         wrow = c.fetchone()
         conn.close()
-    tf = (wrow[0] if wrow and wrow[0] in ALLOWED_TIMEFRAMES else user_tf)
+    if wrow and wrow[0] in ALLOWED_TIMEFRAMES:
+        tf = wrow[0]
+    if not sym:
+        return jsonify({"error": "Symbol required"}), 400
+
+    price = 0.0
+    klines = None
+    of = {'footprint': 0.0, 'cvd': 0.0}
+    base = sym.replace("_USDT", "").replace("USDT", "")
+    is_major = base in BIG_COINS
     lookback = get_lookback(tf)
 
-    k = None
-    of = {}
-    price = 0.0
-    is_major = False
-
     if ex == "binance_fut":
-        k = fetch_binance_klines(sym, TIMEFRAME_MAP[tf]["binance"], lookback)
-        of = fetch_binance_orderflow(sym)
-        is_major = (sym[:-4] if sym.endswith("USDT") else sym) in BIG_COINS
         r = safe_get(BINANCE_FUTURES_TICKERS)
         if r is not None and r.status_code == 200:
             for t in r.json():
-                if t.get("symbol") == sym: price = float(t.get("lastPrice", 0)); break
+                if t.get("symbol") == sym:
+                    price = float(t.get("lastPrice", 0)); break
+        klines = fetch_binance_klines(sym, TIMEFRAME_MAP[tf]["binance"], lookback)
+        of = fetch_binance_orderflow(sym)
     elif ex == "gateio_fut":
-        k = fetch_gateio_klines(sym, TIMEFRAME_MAP[tf]["gateio"], lookback)
-        of = fetch_gateio_orderflow(sym)
-        is_major = sym.split("_")[0] in BIG_COINS
         r = safe_get(GATEIO_FUTURES_TICKERS)
         if r is not None and r.status_code == 200:
             for t in r.json():
-                if t.get("contract") == sym: price = float(t.get("last", 0)); break
+                if t.get("contract") == sym:
+                    price = float(t.get("last", 0)); break
+        klines = fetch_gateio_klines(sym, TIMEFRAME_MAP[tf]["gateio"], lookback)
+        of = fetch_gateio_orderflow(sym)
     elif ex == "mexc_fut":
-        k = fetch_mexc_klines(sym, TIMEFRAME_MAP[tf]["mexc"], lookback)
-        of = fetch_mexc_orderflow(sym)
-        is_major = sym.split("_")[0] in BIG_COINS
         r = safe_get(MEXC_FUTURES_TICKERS)
         if r is not None and r.status_code == 200:
             for t in (r.json().get("data") or []):
-                if t.get("symbol") == sym: price = float(t.get("lastPrice", 0)); break
+                if t.get("symbol") == sym:
+                    price = float(t.get("lastPrice", 0)); break
+        klines = fetch_mexc_klines(sym, TIMEFRAME_MAP[tf]["mexc"], lookback)
+        of = fetch_mexc_orderflow(sym)
     elif ex == "cmc":
-        pair = f"{sym}USDT"
-        k = fetch_binance_klines(pair, TIMEFRAME_MAP[tf]["binance"], lookback)
-        of = fetch_binance_orderflow(pair)
-        is_major = sym in BIG_COINS
         for coin in fetch_cmc_listings(100):
             if (coin.get("symbol") or "").upper() == sym:
-                price = float((((coin.get("quote") or {}).get("USD") or {}).get("price")) or 0)
-                break
+                q = (coin.get("quote") or {}).get("USD") or {}
+                price = float(q.get("price") or 0); break
+        pair = f"{sym}USDT"
+        klines = fetch_binance_klines(pair, TIMEFRAME_MAP[tf]["binance"], lookback)
+        of = fetch_binance_orderflow(pair)
+    else:
+        return jsonify({"error": "Unsupported exchange"}), 400
 
-    if not k or len(k["closes"]) < 20:
-        return jsonify({"error": "Not enough candle data for OWFAH analysis"}), 404
+    if not klines or len(klines["closes"]) < 20:
+        return jsonify({"error": "Not enough candle data for OWFAH"})
     if not price:
-        price = k["closes"][-1]
+        price = klines["closes"][-1]
 
-    sig = calculate_owfah(k["deltas"], k["volumes"], of.get("footprint", 0.0), k, price, of, is_major=is_major, tf=tf)
+    sig = calculate_owfah(klines["deltas"], klines["volumes"], of.get("footprint", 0.0), klines, price, of, is_major=is_major, tf=tf)
     return jsonify({"price": price, "timeframe": tf, "signal": sig})
 
 # =========================
-# STOCKS API ROUTES
+# NOTIFICATIONS API (alerts_log — logged by scanner)
 # =========================
-@app.route("/api/stocks/watchlist", methods=["GET", "POST", "DELETE"])
-@login_required
-def api_stocks_watchlist():
-    if request.method == "GET":
-        syms = stock_get_watchlist()
-        now = int(time.time())
-        day_key, week_key, month_key = get_period_keys(now)
-        items = []
-        for sym in syms:
-            asset_type = "commodity" if sym in COMMODITIES else ("forex" if "/" in sym else "stock")
-            price = None
-            with _stock_db_lock:
-                conn = get_stock_db()
-                c = conn.cursor()
-                c.execute("""
-                    SELECT baseline_price, daily_start_price, daily_start_date,
-                           weekly_start_price, weekly_start_date,
-                           monthly_start_price, monthly_start_date
-                    FROM assets WHERE symbol=?
-                """, (sym,))
-                row = c.fetchone()
-                conn.close()
-            if row and row[0]:
-                price = float(row[0])
-            d_pct = w_pct = m_pct = None
-            if row and price:
-                d_start = row[1] if row[2] == day_key else price
-                w_start = row[3] if row[4] == week_key else price
-                m_start = row[5] if row[6] == month_key else price
-                d_pct, w_pct, m_pct = compute_timeframe_pcts(price, d_start, w_start, m_start)
-            supported_tf = "1h / 1d" if "/" in sym else None
-            items.append({
-                "symbol": sym,
-                "type": asset_type,
-                "price": price,
-                "daily_pct": d_pct,
-                "weekly_pct": w_pct,
-                "monthly_pct": m_pct,
-                "supported_tf": supported_tf,
-            })
-        return jsonify({"watchlist": items})
-
-    data = request.get_json(silent=True) or {}
-    sym = normalize_symbol(data.get("symbol") or "")
-    if not sym:
-        return jsonify({"error": "Symbol required"}), 400
-    if request.method == "POST":
-        stock_add_to_watchlist(sym)
-    else:
-        stock_remove_from_watchlist(sym)
-    return jsonify({"ok": True})
-
-@app.route("/api/stocks/bookmarks", methods=["GET", "POST", "DELETE"])
-@login_required
-def api_stocks_bookmarks():
-    if request.method == "GET":
-        rows = stock_get_bookmarks()
-        items = []
-        for sym, last_price, last_change, last_dir, last_alert_time, note in rows:
-            hist_rows = stock_get_bookmark_history(sym, limit=4)
-            hist = [{
-                "day": time.strftime("%a", time.localtime(h[0])),
-                "price": h[1],
-                "change_pct": h[2],
-                "direction": h[3],
-            } for h in hist_rows]
-            items.append({
-                "symbol": sym,
-                "last_price": last_price,
-                "last_change": last_change,
-                "last_direction": last_dir,
-                "last_alert_time": last_alert_time,
-                "note": note,
-                "history": hist,
-            })
-        return jsonify({"bookmarks": items})
-
-    data = request.get_json(silent=True) or {}
-    sym = normalize_symbol(data.get("symbol") or "")
-    if not sym:
-        return jsonify({"error": "Symbol required"}), 400
-    if request.method == "POST":
-        stock_add_to_bookmarks(sym, note=data.get("note"))
-    else:
-        stock_remove_from_bookmarks(sym)
-    return jsonify({"ok": True})
-
-@app.route("/api/stocks/trend")
-@login_required
-def api_stocks_trend():
-    sym = normalize_symbol(request.args.get("symbol") or "")
-    if not sym:
-        return jsonify({"error": "Symbol required"}), 400
-
-    price = None
-    asset_type = "stock"
-    if sym in COMMODITIES:
-        asset_type = "commodity"
-        res = get_commodity_data([sym])
-        price = res.get(sym)
-    elif sym in CURRENCIES or "/" in sym:
-        asset_type = "forex"
-        res = get_forex_data([sym])
-        price = res.get(sym)
-    else:
-        asset_type = "stock"
-        price = get_stock_data(sym)
-
-    if price is None:
-        return jsonify({"error": f"Could not fetch price for {sym}"}), 404
-
-    now = int(time.time())
-    day_key, week_key, month_key = get_period_keys(now)
-
-    with _stock_db_lock:
-        conn = get_stock_db()
-        c = conn.cursor()
-        c.execute("""
-            SELECT daily_start_price, daily_start_date,
-                   weekly_start_price, weekly_start_date,
-                   monthly_start_price, monthly_start_date
-            FROM assets WHERE symbol=?
-        """, (sym,))
-        row = c.fetchone()
-        if not row:
-            c.execute("""
-                INSERT INTO assets
-                (symbol, baseline_price, baseline_volume,
-                 daily_start_price, daily_start_date,
-                 weekly_start_price, weekly_start_date,
-                 monthly_start_price, monthly_start_date)
-                VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (symbol) DO UPDATE SET
-                    baseline_price = EXCLUDED.baseline_price,
-                    baseline_volume = EXCLUDED.baseline_volume,
-                    daily_start_price = EXCLUDED.daily_start_price,
-                    daily_start_date = EXCLUDED.daily_start_date,
-                    weekly_start_price = EXCLUDED.weekly_start_price,
-                    weekly_start_date = EXCLUDED.weekly_start_date,
-                    monthly_start_price = EXCLUDED.monthly_start_price,
-                    monthly_start_date = EXCLUDED.monthly_start_date
-            """, (sym, price, price, day_key, price, week_key, price, month_key))
-            conn.commit()
-            d_start = w_start = m_start = price
-        else:
-            d_start = row[0] if row[1] == day_key and row[0] else price
-            w_start = row[2] if row[3] == week_key and row[2] else price
-            m_start = row[4] if row[5] == month_key and row[4] else price
-        conn.close()
-
-    d_pct, w_pct, m_pct = compute_timeframe_pcts(price, d_start, w_start, m_start)
-    classification = classify_timeframe_move(d_pct, w_pct, m_pct)
-    return jsonify({
-        "symbol": sym,
-        "asset_type": asset_type,
-        "price": price,
-        "daily_pct": d_pct,
-        "weekly_pct": w_pct,
-        "monthly_pct": m_pct,
-        "classification": classification,
-    })
-
-@app.route("/api/stocks/pairs")
-@login_required
-def api_stocks_pairs():
-    strongest, weakest = find_strongest_weakest_pairs()
-    return jsonify({"strongest": strongest, "weakest": weakest})
-
-@app.route("/api/stocks/notifications")
-@login_required
-def api_stocks_notifications():
-    _, pref_platform, _ = get_user_alert_prefs(session["user_id"])
-    if not pref_platform:
-        return jsonify({"alerts": [], "unread": 0, "last_scan": 0})
-    with _stock_db_lock:
-        conn = get_stock_db()
-        conn.row_factory = dict
-        c = conn.cursor()
-        c.execute("SELECT * FROM stock_alerts_log ORDER BY created_at DESC LIMIT 30")
-        rows = [dict(r) for r in c.fetchall()]
-        c.execute("SELECT COUNT(*) FROM stock_alerts_log WHERE read_at IS NULL")
-        cnt_row = c.fetchone()
-        unread = cnt_row[0] if not isinstance(cnt_row, dict) else list(cnt_row.values())[0]
-        c.execute("SELECT last_scan FROM stock_scan_state WHERE id=1")
-        srow = c.fetchone()
-        conn.close()
-    last_scan_val = 0
-    if srow:
-        last_scan_val = srow[0] if not isinstance(srow, dict) else srow.get("last_scan", 0)
-    return jsonify({"alerts": rows, "unread": unread, "last_scan": last_scan_val})
-
-@app.route("/api/stocks/notifications/read", methods=["POST"])
-@login_required
-def api_stocks_notifications_read():
-    data = request.get_json(silent=True) or {}
-    aid = data.get("id")
-    if not aid:
-        return jsonify({"error": "id required"}), 400
-    with _stock_db_lock:
-        conn = get_stock_db()
-        c = conn.cursor()
-        c.execute("UPDATE stock_alerts_log SET read_at=? WHERE id=? AND read_at IS NULL", (int(time.time()), aid))
-        conn.commit()
-        conn.close()
-    return jsonify({"ok": True})
-
-@app.route("/api/stocks/notifications/read-all", methods=["POST"])
-@login_required
-def api_stocks_notifications_read_all():
-    with _stock_db_lock:
-        conn = get_stock_db()
-        c = conn.cursor()
-        c.execute("UPDATE stock_alerts_log SET read_at=? WHERE read_at IS NULL", (int(time.time()),))
-        conn.commit()
-        conn.close()
-    return jsonify({"ok": True})
-
 @app.route("/api/notifications")
 @login_required
 def api_notifications():
-    _, pref_platform, _ = get_user_alert_prefs(session["user_id"])
-    if not pref_platform:
-        return jsonify({"alerts": [], "unread": 0, "last_scan": _last_scan_time})
+    _, exs = get_user_settings(session["user_id"])
+    ex_map = {"binance": "binance_fut", "gateio": "gateio_fut", "mexc": "mexc_fut", "cmc": "cmc"}
+    allowed_ex = [ex_map[e] for e in exs if e in ex_map]
     with _db_lock:
         conn = get_db()
-        conn.row_factory = dict
         c = conn.cursor()
-        c.execute("""SELECT * FROM alerts_log
-                     WHERE user_id IS NULL OR user_id=?
-                     ORDER BY created_at DESC LIMIT 30""", (session["user_id"],))
-        rows = [dict(r) for r in c.fetchall()]
-        c.execute("""SELECT COUNT(*) FROM alerts_log
-                     WHERE read_at IS NULL AND (user_id IS NULL OR user_id=?)""", (session["user_id"],))
-        cnt_row = c.fetchone()
-        unread = cnt_row[0] if not isinstance(cnt_row, dict) else list(cnt_row.values())[0]
-        c.execute("SELECT last_scan FROM scan_state WHERE id=1")
-        srow = c.fetchone()
+        if allowed_ex:
+            placeholders = ",".join("?" for _ in allowed_ex)
+            c.execute(f"""SELECT id, exchange, symbol, signal, score, details, price, change_pct, timeframe, kind, created_at, read_at
+                         FROM alerts_log WHERE exchange IN ({placeholders})
+                         ORDER BY created_at DESC LIMIT 40""", allowed_ex)
+        else:
+            c.execute("""SELECT id, exchange, symbol, signal, score, details, price, change_pct, timeframe, kind, created_at, read_at
+                         FROM alerts_log ORDER BY created_at DESC LIMIT 40""")
+        rows = c.fetchall()
+        c.execute("SELECT last_scan, last_count FROM scan_state WHERE id=1")
+        st = c.fetchone()
         conn.close()
-    srow_val = 0
-    if srow:
-        srow_val = srow[0] if not isinstance(srow, dict) else srow.get("last_scan", 0)
-    last_scan = (srow_val if srow_val else 0) or _last_scan_time
-    return jsonify({"alerts": rows, "unread": unread, "last_scan": last_scan})
+
+    alerts = [{
+        "id": r[0], "exchange": r[1], "symbol": r[2], "signal": r[3],
+        "score": r[4], "details": r[5], "price": r[6], "change_pct": r[7],
+        "timeframe": r[8], "kind": r[9], "created_at": r[10], "read_at": r[11]
+    } for r in rows]
+    unread = sum(1 for a in alerts if not a["read_at"])
+    return jsonify({
+        "alerts": alerts,
+        "unread": unread,
+        "last_scan": st[0] if st else 0,
+        "last_count": st[1] if st else 0
+    })
 
 @app.route("/api/notifications/read", methods=["POST"])
 @login_required
 def api_notifications_read():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(force=True) or {}
     aid = data.get("id")
-    if not aid:
-        return jsonify({"error": "id required"}), 400
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
@@ -4744,17 +5187,219 @@ def api_notifications_read_all():
     with _db_lock:
         conn = get_db()
         c = conn.cursor()
-        c.execute("UPDATE alerts_log SET read_at=? WHERE read_at IS NULL AND (user_id IS NULL OR user_id=?)",
-                  (int(time.time()), session["user_id"]))
+        c.execute("UPDATE alerts_log SET read_at=? WHERE read_at IS NULL", (int(time.time()),))
         conn.commit()
         conn.close()
     return jsonify({"ok": True})
 
 # =========================
-# MAIN
+# STOCKS API ROUTES
 # =========================
+def classify_stock_asset_type(symbol):
+    s = normalize_symbol(symbol)
+    if s in COMMODITIES:
+        return "commodity"
+    if s in CURRENCIES or "/" in s:
+        return "forex"
+    return "stock"
+
+def fetch_live_price_for_any_asset(symbol):
+    s = normalize_symbol(symbol)
+    atype = classify_stock_asset_type(s)
+    if atype == "commodity":
+        d = get_commodity_data([s])
+        return atype, d.get(s)
+    if atype == "forex":
+        d = get_forex_data([s])
+        return atype, d.get(s)
+    return atype, get_stock_data(s)
+
+@app.route("/api/stocks/watchlist", methods=["GET", "POST", "DELETE"])
+@login_required
+def api_stocks_watchlist():
+    if request.method == "GET":
+        syms = stock_get_watchlist()
+        out = []
+        with _stock_db_lock:
+            conn = get_stock_db()
+            c = conn.cursor()
+            for sym in syms:
+                c.execute("""SELECT baseline_price, daily_start_price, weekly_start_price, monthly_start_price
+                             FROM assets WHERE symbol=?""", (sym,))
+                row = c.fetchone()
+                price = row[0] if row and row[0] else None
+                d_pct, w_pct, m_pct = compute_timeframe_pcts(
+                    price, row[1] if row else None, row[2] if row else None, row[3] if row else None
+                ) if price else (None, None, None)
+                out.append({
+                    "symbol": sym,
+                    "type": classify_stock_asset_type(sym),
+                    "price": price,
+                    "daily_pct": d_pct,
+                    "weekly_pct": w_pct,
+                    "monthly_pct": m_pct,
+                    "supported_tf": "D/W/M"
+                })
+            conn.close()
+        return jsonify({"watchlist": out})
+
+    data = request.get_json(force=True) or {}
+    sym = normalize_symbol(data.get("symbol") or "")
+    if not sym:
+        return jsonify({"error": "Symbol required"}), 400
+    if request.method == "POST":
+        stock_add_to_watchlist(sym)
+        return jsonify({"ok": True, "symbol": sym})
+    stock_remove_from_watchlist(sym)
+    return jsonify({"ok": True, "symbol": sym})
+
+@app.route("/api/stocks/bookmarks", methods=["GET", "POST", "DELETE"])
+@login_required
+def api_stocks_bookmarks():
+    if request.method == "GET":
+        rows = stock_get_bookmarks()
+        out = []
+        for sym, last_p, last_chg, last_dir, last_ts, note in rows:
+            hist_rows = stock_get_bookmark_history(sym, limit=5)
+            hist = [{
+                "day": time.strftime("%a", time.localtime(h[0])),
+                "price": h[1],
+                "change_pct": h[2],
+                "direction": h[3],
+                "volume": h[4]
+            } for h in reversed(hist_rows)]
+            out.append({
+                "symbol": sym,
+                "last_price": last_p,
+                "last_change": last_chg,
+                "last_direction": last_dir,
+                "last_alert_time": last_ts,
+                "note": note,
+                "history": hist
+            })
+        return jsonify({"bookmarks": out})
+
+    data = request.get_json(force=True) or {}
+    sym = normalize_symbol(data.get("symbol") or "")
+    if not sym:
+        return jsonify({"error": "Symbol required"}), 400
+    if request.method == "POST":
+        stock_add_to_bookmarks(sym, note=data.get("note"))
+        return jsonify({"ok": True, "symbol": sym})
+    stock_remove_from_bookmarks(sym)
+    return jsonify({"ok": True, "symbol": sym})
+
+@app.route("/api/stocks/trend")
+@login_required
+def api_stocks_trend():
+    sym = normalize_symbol(request.args.get("symbol") or "")
+    if not sym:
+        return jsonify({"error": "Symbol required"}), 400
+    atype, price = fetch_live_price_for_any_asset(sym)
+    if not price:
+        return jsonify({"error": f"Could not fetch live quote for {sym}"}), 404
+
+    now = int(time.time())
+    day_key, week_key, month_key = get_period_keys(now)
+    with _stock_db_lock:
+        conn = get_stock_db()
+        c = conn.cursor()
+        c.execute("""SELECT daily_start_price, daily_start_date,
+                            weekly_start_price, weekly_start_date,
+                            monthly_start_price, monthly_start_date
+                     FROM assets WHERE symbol=?""", (sym,))
+        row = c.fetchone()
+        if not row:
+            d_sp, w_sp, m_sp = price, price, price
+            c.execute("""INSERT INTO assets
+                (symbol, baseline_price, daily_start_price, daily_start_date,
+                 weekly_start_price, weekly_start_date, monthly_start_price, monthly_start_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING""",
+                (sym, price, d_sp, day_key, w_sp, week_key, m_sp, month_key))
+            conn.commit()
+        else:
+            d_sp = row[0] if (row[1] == day_key and row[0]) else price
+            w_sp = row[2] if (row[3] == week_key and row[2]) else price
+            m_sp = row[4] if (row[5] == month_key and row[4]) else price
+        conn.close()
+
+    d_pct, w_pct, m_pct = compute_timeframe_pcts(price, d_sp, w_sp, m_sp)
+    label = classify_timeframe_move(d_pct, w_pct, m_pct)
+    return jsonify({
+        "symbol": sym,
+        "asset_type": atype,
+        "price": price,
+        "daily_pct": d_pct,
+        "weekly_pct": w_pct,
+        "monthly_pct": m_pct,
+        "classification": label
+    })
+
+@app.route("/api/stocks/pairs")
+@login_required
+def api_stocks_pairs():
+    strongest, weakest = find_strongest_weakest_pairs()
+    return jsonify({
+        "strongest": strongest,
+        "weakest": weakest,
+        "last_report": currency_state.get("last_report")
+    })
+
+@app.route("/api/stocks/notifications")
+@login_required
+def api_stocks_notifications():
+    with _stock_db_lock:
+        conn = get_stock_db()
+        c = conn.cursor()
+        c.execute("""SELECT id, asset_type, symbol, direction, price, change_pct, volume,
+                            daily_pct, weekly_pct, monthly_pct, tf_label, watched, bookmarked,
+                            confirmation, created_at, read_at
+                     FROM stock_alerts_log ORDER BY created_at DESC LIMIT 40""")
+        rows = c.fetchall()
+        c.execute("SELECT last_scan, last_count FROM stock_scan_state WHERE id=1")
+        st = c.fetchone()
+        conn.close()
+
+    alerts = [{
+        "id": r[0], "asset_type": r[1], "symbol": r[2], "direction": r[3],
+        "price": r[4], "change_pct": r[5], "volume": r[6],
+        "daily_pct": r[7], "weekly_pct": r[8], "monthly_pct": r[9],
+        "tf_label": r[10], "watched": bool(r[11]), "bookmarked": bool(r[12]),
+        "confirmation": r[13] or "", "created_at": r[14], "read_at": r[15]
+    } for r in rows]
+    unread = sum(1 for a in alerts if not a["read_at"])
+    return jsonify({
+        "alerts": alerts,
+        "unread": unread,
+        "last_scan": st[0] if st else 0,
+        "last_count": st[1] if st else 0
+    })
+
+@app.route("/api/stocks/notifications/read", methods=["POST"])
+@login_required
+def api_stocks_notifications_read():
+    data = request.get_json(force=True) or {}
+    aid = data.get("id")
+    with _stock_db_lock:
+        conn = get_stock_db()
+        c = conn.cursor()
+        c.execute("UPDATE stock_alerts_log SET read_at=? WHERE id=? AND read_at IS NULL", (int(time.time()), aid))
+        conn.commit()
+        conn.close()
+    return jsonify({"ok": True})
+
+@app.route("/api/stocks/notifications/read-all", methods=["POST"])
+@login_required
+def api_stocks_notifications_read_all():
+    with _stock_db_lock:
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("UPDATE stock_alerts_log SET read_at=? WHERE read_at IS NULL", (int(time.time()),))
+        conn.commit()
+        conn.close()
+    return jsonify({"ok": True})
+
 if __name__ == "__main__":
     ensure_scanner_started()
     ensure_stock_scanner_started()
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
